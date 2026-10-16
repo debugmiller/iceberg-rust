@@ -16,6 +16,7 @@
 // under the License.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use uuid::Uuid;
@@ -29,10 +30,14 @@ use crate::transaction::snapshot::validate_files_not_live;
 use crate::transaction::{ActionCommit, TransactionAction};
 use crate::{Error, ErrorKind};
 
+/// A check run against the table the append is about to be applied to.
+type Precondition = Arc<dyn Fn(&Table) -> Result<()> + Send + Sync>;
+
 /// FastAppendAction is a transaction action for fast append data files to the table.
 #[derive(Clone)]
 pub struct FastAppendAction {
     check_duplicate: bool,
+    precondition: Option<Precondition>,
     /// Overrides the commit UUID of the producer created in `new_state`.
     commit_uuid: Option<Uuid>,
     snapshot_properties: HashMap<String, String>,
@@ -46,6 +51,7 @@ impl FastAppendAction {
     pub(crate) fn new() -> Self {
         Self {
             check_duplicate: true,
+            precondition: None,
             commit_uuid: None,
             snapshot_properties: HashMap::default(),
             added_data_files: vec![],
@@ -56,6 +62,21 @@ impl FastAppendAction {
     /// Set whether to check duplicate files
     pub fn with_check_duplicate(mut self, v: bool) -> Self {
         self.check_duplicate = v;
+        self
+    }
+
+    /// Run `check` against the table every time the append is applied: first on the table the transaction
+    /// started from, then on the refreshed table each time a commit conflict makes it retry. An error from it
+    /// stops the commit and is returned as it is; mark it non-retryable (the default), or the commit retries.
+    ///
+    /// This is how a caller makes "has this already been committed?" atomic with the commit: the check sees
+    /// exactly the table the commit is based on, and a concurrent commit that changes it fails this commit's
+    /// compare-and-swap, which re-runs the check.
+    pub fn with_precondition(
+        mut self,
+        check: impl Fn(&Table) -> Result<()> + Send + Sync + 'static,
+    ) -> Self {
+        self.precondition = Some(Arc::new(check));
         self
     }
 
@@ -128,6 +149,9 @@ impl TransactionAction for FastAppendAction {
         state: &mut SimpleSnapshotProducer,
         table: &Table,
     ) -> Result<ActionCommit> {
+        if let Some(check) = &self.precondition {
+            check(table)?;
+        }
         self.validate()?;
         if self.check_duplicate {
             validate_files_not_live(table, &self.added_data_files).await?;
@@ -497,6 +521,46 @@ mod tests {
             .err()
             .expect("delete files must be rejected");
         assert_eq!(err.kind(), ErrorKind::DataInvalid);
+    }
+
+    /// The precondition sees the table the append is applied to and stops the commit when it fails.
+    #[tokio::test]
+    async fn test_precondition_stops_the_append() {
+        use crate::error::Error;
+
+        let table = make_v2_minimal_table();
+        let file = DataFileBuilder::default()
+            .content(DataContentType::Data)
+            .file_path("test/precondition.parquet".to_string())
+            .file_format(DataFileFormat::Parquet)
+            .partition(Struct::from_iter([Some(Literal::long(300))]))
+            .file_size_in_bytes(100)
+            .record_count(1)
+            .partition_spec_id(table.metadata().default_partition_spec_id())
+            .build()
+            .unwrap();
+        let seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = seen.clone();
+        let stopped = Transaction::new(&table)
+            .fast_append()
+            .add_data_files(vec![file.clone()])
+            .with_precondition(move |_| {
+                counted.fetch_add(1, Ordering::SeqCst);
+                Err(Error::new(ErrorKind::PreconditionFailed, "already there"))
+            });
+        let err = commit_with_fresh_state(stopped, &table)
+            .await
+            .err()
+            .expect("the check failed");
+        assert_eq!(err.kind(), ErrorKind::PreconditionFailed);
+        assert!(!err.retryable());
+        assert_eq!(seen.load(Ordering::SeqCst), 1);
+
+        let passed = Transaction::new(&table)
+            .fast_append()
+            .add_data_files(vec![file])
+            .with_precondition(|_| Ok(()));
+        assert!(commit_with_fresh_state(passed, &table).await.is_ok());
     }
 
     #[tokio::test]
