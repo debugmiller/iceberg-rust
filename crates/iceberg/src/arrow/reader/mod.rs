@@ -35,6 +35,7 @@ const DEFAULT_RANGE_FETCH_CONCURRENCY: usize = 10;
 const DEFAULT_METADATA_SIZE_HINT: usize = 512 * 1024;
 
 mod file_reader;
+mod metadata_cache;
 mod options;
 mod pipeline;
 mod positional_deletes;
@@ -43,6 +44,7 @@ mod projection;
 mod row_filter;
 mod row_lineage;
 pub use file_reader::ArrowFileReader;
+pub use metadata_cache::{ParquetMetadataCache, ParquetMetadataCacheStats};
 pub use options::{ArrowReaderOptions, ParquetReadOptions};
 use predicate_visitor::{CollectFieldIdVisitor, PredicateConverter};
 use projection::{
@@ -54,6 +56,7 @@ use projection::{
 pub struct ArrowReaderBuilder {
     options: ArrowReaderOptions,
     file_io: FileIO,
+    metadata_cache: Option<ParquetMetadataCache>,
     runtime: Runtime,
 }
 
@@ -63,6 +66,7 @@ impl ArrowReaderBuilder {
         ArrowReaderBuilder {
             options: ArrowReaderOptions::default(),
             file_io,
+            metadata_cache: None,
             runtime,
         }
     }
@@ -76,6 +80,15 @@ impl ArrowReaderBuilder {
     /// Replaces Parquet I/O settings while preserving other reader settings.
     pub fn with_parquet_options(mut self, options: ParquetReadOptions) -> Self {
         self.options = self.options.with_parquet_options(options);
+        self
+    }
+
+    /// Keeps the parsed Parquet footers of the data files this reader opens in `cache`, so that several tasks on one
+    /// file (byte ranges of it) fetch and decode the footer and page indexes once. Off by default. The cache can be
+    /// shared by many readers. A cached footer is not re-read, so the reader's read-ahead of a file's tail (in a
+    /// caching `FileIO`) does not see the tail again.
+    pub fn with_metadata_cache(mut self, cache: ParquetMetadataCache) -> Self {
+        self.metadata_cache = Some(cache);
         self
     }
 
@@ -97,6 +110,7 @@ impl ArrowReaderBuilder {
                 self.runtime.clone(),
             ),
             runtime: self.runtime.clone(),
+            metadata_cache: self.metadata_cache,
         }
     }
 }
@@ -109,6 +123,8 @@ pub struct ArrowReader {
     delete_file_loader: CachingDeleteFileLoader,
 
     runtime: Runtime,
+    /// Parsed footers shared by the tasks that open a file, when set.
+    metadata_cache: Option<ParquetMetadataCache>,
 }
 
 #[cfg(test)]
