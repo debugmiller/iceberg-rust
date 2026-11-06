@@ -972,7 +972,10 @@ mod tests {
         let tx = Transaction::new(&table);
 
         // z is top level and required; person.age is required inside an optional struct.
-        let action = tx.update_schema().make_optional("z").make_optional("person.age");
+        let action = tx
+            .update_schema()
+            .make_optional("z")
+            .make_optional("person.age");
 
         let mut action_commit = commit_with_fresh_state(action, &table).await.unwrap();
         let updates = action_commit.take_updates();
