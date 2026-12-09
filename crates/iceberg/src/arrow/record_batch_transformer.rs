@@ -19,6 +19,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use arrow_arith::boolean::is_not_null;
+use arrow_arith::numeric::add;
 use arrow_array::cast::AsArray;
 use arrow_array::{
     Array as ArrowArray, ArrayRef, Int32Array, Int64Array, ListArray, MapArray, RecordBatch,
@@ -44,7 +45,8 @@ use crate::arrow::{
 };
 use crate::error::invalid_data;
 use crate::metadata_columns::{
-    RESERVED_COL_NAME_PARTITION, RESERVED_FIELD_ID_PARTITION, get_metadata_field,
+    RESERVED_COL_NAME_PARTITION, RESERVED_FIELD_ID_PARTITION, RESERVED_FIELD_ID_POS,
+    RESERVED_FIELD_ID_ROW_ID, get_metadata_field,
 };
 use crate::spec::{
     Datum, Literal, PartitionSpec, PrimitiveLiteral, Schema as IcebergSchema, Struct, StructType,
@@ -188,6 +190,15 @@ pub(crate) enum ColumnSource {
         field_id: i32,
         source_index: usize,
         target_type: DataType,
+    },
+
+    // The `_row_id` metadata column: all null when `first_row_id` is `None`
+    // (matching Java `ValueReaders.rowIds`); otherwise the stored value where it
+    // is non-null, else `first_row_id` plus the row number.
+    RowId {
+        row_number_index: Option<usize>,
+        stored_index: Option<usize>,
+        first_row_id: Option<i64>,
     },
     // The iceberg spec refers to other permissible schema evolution actions
     // (see https://iceberg.apache.org/spec/#schema-evolution):
@@ -670,6 +681,13 @@ pub(crate) struct RecordBatchTransformerBuilder {
     projected_iceberg_field_ids: Vec<i32>,
     constant_fields: HashMap<i32, ColumnConstant>,
     virtual_fields: HashSet<i32>,
+    row_id: Option<RowIdLineage>,
+}
+
+/// `_row_id` is projected and built from the batch's row number and stored `_row_id` columns.
+#[derive(Debug, Clone, Copy)]
+struct RowIdLineage {
+    first_row_id: Option<i64>,
 }
 
 /// How a metadata (or identity-partition) column's values are supplied.
@@ -741,6 +759,7 @@ impl RecordBatchTransformerBuilder {
             projected_iceberg_field_ids: projected_iceberg_field_ids.to_vec(),
             constant_fields: HashMap::new(),
             virtual_fields: HashSet::new(),
+            row_id: None,
         }
     }
 
@@ -819,6 +838,14 @@ impl RecordBatchTransformerBuilder {
         self
     }
 
+    /// Build the `_row_id` column from the batch's `_pos` row number column and any stored
+    /// `_row_id` column. The row number column is only read when `first_row_id` is set.
+    pub(crate) fn with_row_id(mut self, first_row_id: Option<i64>) -> Self {
+        self.row_id = Some(RowIdLineage { first_row_id });
+        self.virtual_fields.insert(RESERVED_FIELD_ID_ROW_ID);
+        self
+    }
+
     /// Set a pre-computed _partition column constant directly.
     pub(crate) fn with_partition_constant(mut self, partition_column: StructConstant) -> Self {
         self.constant_fields.insert(
@@ -834,6 +861,7 @@ impl RecordBatchTransformerBuilder {
             projected_iceberg_field_ids: self.projected_iceberg_field_ids,
             constant_fields: self.constant_fields,
             virtual_fields: self.virtual_fields,
+            row_id: self.row_id,
             batch_transform: None,
         }
     }
@@ -881,6 +909,8 @@ pub(crate) struct RecordBatchTransformer {
     // Iceberg projection rules (name mapping / initial-default / null)
     virtual_fields: HashSet<i32>,
 
+    row_id: Option<RowIdLineage>,
+
     // BatchTransform gets lazily constructed based on the schema of
     // the first RecordBatch we receive from the file
     batch_transform: Option<BatchTransform>,
@@ -923,6 +953,7 @@ impl RecordBatchTransformer {
                     &self.projected_iceberg_field_ids,
                     &self.constant_fields,
                     &self.virtual_fields,
+                    self.row_id,
                 )?);
 
                 self.process_record_batch(record_batch)?
@@ -943,6 +974,7 @@ impl RecordBatchTransformer {
         projected_iceberg_field_ids: &[i32],
         constant_fields: &HashMap<i32, ColumnConstant>,
         virtual_fields: &HashSet<i32>,
+        row_id: Option<RowIdLineage>,
     ) -> Result<BatchTransform> {
         let mapped_unprojected_arrow_schema = Arc::new(schema_to_arrow_schema(snapshot_schema)?);
         let field_id_to_mapped_schema_map =
@@ -1043,7 +1075,12 @@ impl RecordBatchTransformer {
 
         let target_schema = Arc::new(ArrowSchema::new(fields?));
 
-        match Self::compare_schemas(source_schema, &target_schema) {
+        // A built `_row_id` replaces any stored one, so the columns are always rebuilt.
+        let comparison = match row_id {
+            Some(_) => SchemaComparison::Different,
+            None => Self::compare_schemas(source_schema, &target_schema),
+        };
+        match comparison {
             SchemaComparison::Equivalent => Ok(
                 match Self::with_variant_extensions(source_schema, &target_schema) {
                     Some(target_schema) => BatchTransform::ModifySchema { target_schema },
@@ -1059,6 +1096,7 @@ impl RecordBatchTransformer {
                     field_id_to_mapped_schema_map,
                     constant_fields,
                     virtual_fields,
+                    row_id,
                 )?,
                 target_schema,
             }),
@@ -1163,6 +1201,7 @@ impl RecordBatchTransformer {
         field_id_to_mapped_schema_map: HashMap<i32, (FieldRef, usize)>,
         constant_fields: &HashMap<i32, ColumnConstant>,
         virtual_fields: &HashSet<i32>,
+        row_id: Option<RowIdLineage>,
     ) -> Result<Vec<ColumnSource>> {
         let field_id_to_source_schema_map =
             Self::build_field_id_to_arrow_schema_map(source_schema)?;
@@ -1255,6 +1294,21 @@ impl RecordBatchTransformer {
                         });
                     }
                     None => {}
+                }
+
+                if let (RESERVED_FIELD_ID_ROW_ID, Some(RowIdLineage { first_row_id })) =
+                    (*field_id, row_id)
+                {
+                    let source_index = |field_id| {
+                        field_id_to_source_schema_map
+                            .get(&field_id)
+                            .map(|(_, index)| *index)
+                    };
+                    return Ok(ColumnSource::RowId {
+                        row_number_index: source_index(RESERVED_FIELD_ID_POS),
+                        stored_index: source_index(RESERVED_FIELD_ID_ROW_ID),
+                        first_row_id,
+                    });
                 }
 
                 if virtual_fields.contains(field_id) {
@@ -1452,6 +1506,17 @@ impl RecordBatchTransformer {
                             target_type,
                         )?
                     }
+
+                    ColumnSource::RowId {
+                        row_number_index,
+                        stored_index,
+                        first_row_id,
+                    } => row_id_column(
+                        *first_row_id,
+                        row_number_index.map(|idx| &columns[idx]),
+                        stored_index.map(|idx| &columns[idx]),
+                        num_rows,
+                    )?,
                 })
             })
             .collect()
@@ -1552,6 +1617,53 @@ impl RecordBatchTransformer {
     }
 }
 
+/// Builds the `_row_id` column.
+///
+/// - `first_row_id == None`: the file carries no row lineage, so `_row_id` is all-null
+///   (matching Java `ValueReaders.rowIds`).
+/// - `first_row_id == Some(base)`: `_row_id` is the `stored` value where the file carries one
+///   and it is non-null, else `base + row_number`.
+pub(crate) fn row_id_column(
+    first_row_id: Option<i64>,
+    row_number: Option<&ArrayRef>,
+    stored: Option<&ArrayRef>,
+    num_rows: usize,
+) -> Result<ArrayRef> {
+    let Some(base) = first_row_id else {
+        return Ok(Arc::new(Int64Array::new_null(num_rows)));
+    };
+    let pos = row_number.ok_or_else(|| {
+        Error::new(
+            ErrorKind::Unexpected,
+            "_row_id synthesis requires the _pos position column in the record batch",
+        )
+    })?;
+    if pos.data_type() != &DataType::Int64 {
+        return Err(Error::new(
+            ErrorKind::Unexpected,
+            format!(
+                "_pos position column must be Int64, got {}",
+                pos.data_type()
+            ),
+        ));
+    }
+
+    let fallback = add(pos, &Int64Array::new_scalar(base))?;
+    match stored {
+        Some(id) => {
+            if id.data_type() != &DataType::Int64 {
+                return Err(invalid_data!(
+                    "_row_id source must be Int64, got {}",
+                    id.data_type()
+                ));
+            }
+            Ok(zip(&is_not_null(id)?, id, &fallback)?)
+        }
+        None => Ok(fallback),
+    }
+}
+
+/// Returns the field id in `field`'s metadata, ignoring a missing or unparsable one.
 fn parsed_field_id(field: &Field) -> Option<i32> {
     field
         .metadata()
@@ -4324,5 +4436,204 @@ mod test {
             .unwrap();
         assert!(month_col.is_null(0));
         assert!(month_col.is_null(1));
+    }
+
+    mod row_id {
+        use std::sync::Arc;
+
+        use arrow_array::cast::AsArray;
+        use arrow_array::types::Int64Type;
+        use arrow_array::{ArrayRef, Int32Array, Int64Array, RecordBatch};
+        use arrow_schema::{DataType, Schema as ArrowSchema};
+
+        use super::super::field_with_id;
+        use crate::ErrorKind;
+        use crate::arrow::record_batch_transformer::RecordBatchTransformerBuilder;
+        use crate::metadata_columns::{
+            RESERVED_COL_NAME_POS, RESERVED_COL_NAME_ROW_ID, RESERVED_FIELD_ID_POS,
+            RESERVED_FIELD_ID_ROW_ID,
+        };
+        use crate::spec::{NestedField, PrimitiveType, Schema, Type};
+
+        /// A batch as the Parquet reader returns it: `id`, the `_pos` row number column and,
+        /// when `stored` is set, a stored `_row_id` column.
+        fn batch(pos: Vec<i64>, stored: Option<Vec<Option<i64>>>) -> RecordBatch {
+            let mut fields = vec![
+                field_with_id("id", DataType::Int32, true, 1),
+                field_with_id(
+                    RESERVED_COL_NAME_POS,
+                    DataType::Int64,
+                    true,
+                    RESERVED_FIELD_ID_POS,
+                ),
+            ];
+            let mut columns: Vec<ArrayRef> = vec![
+                Arc::new(Int32Array::from_iter_values(0..pos.len() as i32)),
+                Arc::new(Int64Array::from(pos)),
+            ];
+            if let Some(stored) = stored {
+                fields.push(field_with_id(
+                    RESERVED_COL_NAME_ROW_ID,
+                    DataType::Int64,
+                    true,
+                    RESERVED_FIELD_ID_ROW_ID,
+                ));
+                columns.push(Arc::new(Int64Array::from(stored)));
+            }
+            RecordBatch::try_new(Arc::new(ArrowSchema::new(fields)), columns).unwrap()
+        }
+
+        fn transform(
+            batch: RecordBatch,
+            projection: &[i32],
+            first_row_id: Option<i64>,
+        ) -> crate::Result<RecordBatch> {
+            let schema = Schema::builder()
+                .with_fields(vec![
+                    NestedField::optional(1, "id", Type::Primitive(PrimitiveType::Int)).into(),
+                ])
+                .build()
+                .unwrap();
+            RecordBatchTransformerBuilder::new(Arc::new(schema), projection)
+                .with_row_id(first_row_id)
+                .build()
+                .process_record_batch(batch)
+        }
+
+        fn row_ids(batch: RecordBatch, first_row_id: Option<i64>) -> Vec<Option<i64>> {
+            transform(batch, &[1, RESERVED_FIELD_ID_ROW_ID], first_row_id)
+                .unwrap()
+                .column_by_name(RESERVED_COL_NAME_ROW_ID)
+                .unwrap()
+                .as_primitive::<Int64Type>()
+                .iter()
+                .collect()
+        }
+
+        #[test]
+        fn row_id_is_first_row_id_plus_position() {
+            assert_eq!(row_ids(batch(vec![0, 1, 2], None), Some(100)), vec![
+                Some(100),
+                Some(101),
+                Some(102)
+            ]);
+            assert_eq!(row_ids(batch(vec![10, 11, 12], None), Some(100)), vec![
+                Some(110),
+                Some(111),
+                Some(112)
+            ]);
+        }
+
+        #[test]
+        fn stored_row_id_overrides_built_one_where_not_null() {
+            for (stored, expected) in [
+                (vec![Some(5), None, Some(8)], vec![
+                    Some(5),
+                    Some(101),
+                    Some(8),
+                ]),
+                (vec![Some(5), Some(6), Some(7)], vec![
+                    Some(5),
+                    Some(6),
+                    Some(7),
+                ]),
+                (vec![None, None, None], vec![
+                    Some(100),
+                    Some(101),
+                    Some(102),
+                ]),
+            ] {
+                assert_eq!(
+                    row_ids(batch(vec![0, 1, 2], Some(stored)), Some(100)),
+                    expected
+                );
+            }
+        }
+
+        #[test]
+        fn row_id_is_null_without_first_row_id() {
+            assert_eq!(
+                row_ids(batch(vec![0, 1, 2], Some(vec![Some(5), None, None])), None),
+                vec![None, None, None]
+            );
+        }
+
+        #[test]
+        fn row_id_of_empty_batch_is_empty() {
+            assert_eq!(row_ids(batch(vec![], None), Some(100)), vec![]);
+        }
+
+        #[test]
+        fn row_id_replaces_stored_column_in_projection_order() {
+            let result = transform(
+                batch(vec![0, 1], Some(vec![Some(5), None])),
+                &[RESERVED_FIELD_ID_ROW_ID, 1],
+                Some(100),
+            )
+            .unwrap();
+
+            let expected = RecordBatch::try_new(
+                Arc::new(ArrowSchema::new(vec![
+                    field_with_id(
+                        RESERVED_COL_NAME_ROW_ID,
+                        DataType::Int64,
+                        true,
+                        RESERVED_FIELD_ID_ROW_ID,
+                    ),
+                    field_with_id("id", DataType::Int32, true, 1),
+                ])),
+                vec![
+                    Arc::new(Int64Array::from(vec![5, 101])) as ArrayRef,
+                    Arc::new(Int32Array::from(vec![0, 1])) as ArrayRef,
+                ],
+            )
+            .unwrap();
+            assert_eq!(result, expected);
+        }
+
+        #[test]
+        fn row_id_rejects_stored_column_that_is_not_int64() {
+            let batch = RecordBatch::try_new(
+                Arc::new(ArrowSchema::new(vec![
+                    field_with_id(
+                        RESERVED_COL_NAME_POS,
+                        DataType::Int64,
+                        true,
+                        RESERVED_FIELD_ID_POS,
+                    ),
+                    field_with_id(
+                        RESERVED_COL_NAME_ROW_ID,
+                        DataType::Int32,
+                        true,
+                        RESERVED_FIELD_ID_ROW_ID,
+                    ),
+                ])),
+                vec![
+                    Arc::new(Int64Array::from(vec![0])) as ArrayRef,
+                    Arc::new(Int32Array::from(vec![5])) as ArrayRef,
+                ],
+            )
+            .unwrap();
+
+            let err = transform(batch, &[RESERVED_FIELD_ID_ROW_ID], Some(100)).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::DataInvalid);
+        }
+
+        #[test]
+        fn row_id_rejects_batch_without_position() {
+            let batch = RecordBatch::try_new(
+                Arc::new(ArrowSchema::new(vec![field_with_id(
+                    "id",
+                    DataType::Int32,
+                    true,
+                    1,
+                )])),
+                vec![Arc::new(Int32Array::from(vec![0])) as ArrayRef],
+            )
+            .unwrap();
+
+            let err = transform(batch, &[1, RESERVED_FIELD_ID_ROW_ID], Some(100)).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::Unexpected);
+        }
     }
 }

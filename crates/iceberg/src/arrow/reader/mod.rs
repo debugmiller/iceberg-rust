@@ -41,7 +41,6 @@ mod positional_deletes;
 mod predicate_visitor;
 mod projection;
 mod row_filter;
-mod row_lineage;
 pub use file_reader::ArrowFileReader;
 pub use options::{ArrowReaderOptions, ParquetReadOptions};
 use predicate_visitor::{CollectFieldIdVisitor, PredicateConverter};

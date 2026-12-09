@@ -34,7 +34,6 @@ use parquet::arrow::{
 use parquet::encryption::decrypt::FileDecryptionProperties;
 
 use super::predicate_visitor::residual_for_missing_fields;
-use super::row_lineage::synthesize_row_id_column;
 use super::{
     ArrowFileReader, ArrowReader, ParquetReadOptions, add_fallback_field_ids_to_arrow_schema,
     apply_name_mapping_to_arrow_schema, coerce_list_layouts, find_leaf_by_field_id,
@@ -450,11 +449,8 @@ impl FileScanTaskReader {
                 ));
             }
 
-            // `_row_id` is synthesized downstream over the record-batch stream (see
-            // `row_lineage::synthesize_row_id_column`); the transformer only passes the
-            // resulting column through, like `_pos`.
             record_batch_transformer_builder =
-                record_batch_transformer_builder.with_virtual_field(RESERVED_FIELD_ID_ROW_ID);
+                record_batch_transformer_builder.with_row_id(task.first_row_id());
         }
 
         if let (Some(partition_spec), Some(partition_data)) =
@@ -678,15 +674,9 @@ impl FileScanTaskReader {
         }
 
         // Build the batch stream and send all the RecordBatches that it generates
-        // to the requester. When `_row_id` is projected, synthesize it over the raw parquet
-        // batches (using the reader-produced `_pos` position) before the transformer, which
-        // then passes it through as a virtual field.
-        let first_row_id = task.first_row_id();
+        // to the requester.
         let record_batch_stream = record_batch_stream_builder.build()?.map(move |batch| {
-            let mut batch = batch.map_err(|err| -> Error { err.into() })?;
-            if project_row_id {
-                batch = synthesize_row_id_column(batch, first_row_id)?;
-            }
+            let batch = batch.map_err(|err| -> Error { err.into() })?;
             // Process the record batch (type promotion, column reordering, virtual fields, etc.)
             record_batch_transformer.process_record_batch(batch)
         });
