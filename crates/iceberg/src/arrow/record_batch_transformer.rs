@@ -1087,10 +1087,17 @@ impl RecordBatchTransformer {
             return SchemaComparison::Different;
         }
 
+        // A target field with an id is only matched by a source field with the
+        // same id: a matching name or position alone does not identify it.
+        let same_id = |s: &FieldRef, t: &FieldRef| match (parsed_field_id(s), parsed_field_id(t)) {
+            (source, Some(target)) => source == Some(target),
+            (_, None) => true,
+        };
         let field_eq = |a: &FieldRef, b: &FieldRef| {
             a.name() == b.name()
                 && a.data_type() == b.data_type()
                 && a.is_nullable() == b.is_nullable()
+                && same_id(a, b)
         };
 
         let positional = || source_schema.fields().iter().zip(target_schema.fields());
@@ -1112,9 +1119,9 @@ impl RecordBatchTransformer {
 
         // Not a reordering: any type/nullability difference needs a full
         // rebuild; otherwise only names differ and we can just relabel.
-        if positional()
-            .any(|(s, t)| s.data_type() != t.data_type() || s.is_nullable() != t.is_nullable())
-        {
+        if positional().any(|(s, t)| {
+            s.data_type() != t.data_type() || s.is_nullable() != t.is_nullable() || !same_id(s, t)
+        }) {
             SchemaComparison::Different
         } else {
             SchemaComparison::NameChangesOnly
@@ -1545,6 +1552,13 @@ impl RecordBatchTransformer {
     }
 }
 
+fn parsed_field_id(field: &Field) -> Option<i32> {
+    field
+        .metadata()
+        .get(PARQUET_FIELD_ID_META_KEY)
+        .and_then(|id| id.parse::<i32>().ok())
+}
+
 /// Builds a [`StructConstant`] from the unified partition type and a file's
 /// partition spec/data.
 ///
@@ -1655,6 +1669,47 @@ mod test {
             vec![Arc::new(Int32Array::from(x_values)) as ArrayRef],
             None,
         ))
+    }
+
+    #[test]
+    fn absent_field_is_not_read_from_file_column_without_its_id() {
+        let snapshot_schema = Arc::new(
+            Schema::builder()
+                .with_fields(vec![
+                    NestedField::optional(1, "a", Type::Primitive(PrimitiveType::Int)).into(),
+                    NestedField::optional(2, "b", Type::Primitive(PrimitiveType::Int)).into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+        let expected = RecordBatch::try_new(
+            Arc::new(ArrowSchema::new(vec![field_with_id(
+                "b",
+                DataType::Int32,
+                true,
+                2,
+            )])),
+            vec![Arc::new(Int32Array::from(vec![None, None])) as ArrayRef],
+        )
+        .unwrap();
+
+        for file_field in [
+            field_with_id("a", DataType::Int32, true, 1),
+            Field::new("a", DataType::Int32, true),
+            Field::new("b", DataType::Int32, true),
+        ] {
+            let batch = RecordBatch::try_new(Arc::new(ArrowSchema::new(vec![file_field])), vec![
+                Arc::new(Int32Array::from(vec![1, 2])) as ArrayRef,
+            ])
+            .unwrap();
+
+            let result = RecordBatchTransformerBuilder::new(Arc::clone(&snapshot_schema), &[2])
+                .build()
+                .process_record_batch(batch)
+                .unwrap();
+
+            assert_eq!(result, expected);
+        }
     }
 
     fn transform_top_level(column: NestedField, file_column: ArrayRef) -> crate::Result<ArrayRef> {
