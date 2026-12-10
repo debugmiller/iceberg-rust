@@ -34,6 +34,8 @@ use super::column_plan::{FileColumnPlan, FileReadSetup};
 use super::predicate_visitor::residual_for_missing_fields;
 use super::{ArrowFileReader, ArrowReader, ParquetReadOptions};
 use crate::arrow::caching_delete_file_loader::CachingDeleteFileLoader;
+use crate::arrow::delete_file_loader::DeleteLoader;
+use crate::arrow::delete_filter::is_equality_delete;
 use crate::arrow::scan_metrics::{CountingFileRead, ScanMetrics, ScanResult};
 use crate::encryption::StandardKeyMetadata;
 use crate::error::Result;
@@ -135,9 +137,25 @@ impl FileScanTaskReader {
         let should_load_page_index = (self.row_selection_enabled && task.predicate().is_some())
             || !task.deletes().is_empty();
 
+        let eq_deletes: Vec<_> = task
+            .deletes()
+            .iter()
+            .filter(|f| is_equality_delete(f))
+            .cloned()
+            .collect();
         let delete_filter_rx = self
             .delete_file_loader
-            .load_deletes(task.deletes(), task.schema_ref());
+            .load_deletes(&eq_deletes, task.schema_ref());
+
+        let position_deletes = {
+            let loader = self.delete_file_loader.clone();
+            let deletes = task.deletes().to_vec();
+            let path = task.data_file_path().to_string();
+            self.runtime
+                .io()
+                .spawn(async move { loader.load_position_deletes(&deletes, &path).await })
+                .abort_on_drop()
+        };
 
         // `try_flatten_unordered` stops polling the buffered opens once it holds
         // `concurrency_limit_data_files` streams, so spawn the open (#3276).
@@ -331,19 +349,13 @@ impl FileScanTaskReader {
             }
         }
 
-        let positional_delete_indexes = delete_filter.get_delete_vector(&task);
-
-        if let Some(positional_delete_indexes) = positional_delete_indexes {
-            let delete_row_selection = {
-                let positional_delete_indexes = positional_delete_indexes.lock().unwrap();
-
-                ArrowReader::build_deletes_row_selection(
-                    record_batch_stream_builder.metadata().row_groups(),
-                    &selected_row_group_indices,
-                    &positional_delete_indexes,
-                )
-            }?;
-
+        let position_deletes = position_deletes.await??;
+        if position_deletes.len() > 0 {
+            let delete_row_selection = ArrowReader::build_deletes_row_selection(
+                record_batch_stream_builder.metadata().row_groups(),
+                &selected_row_group_indices,
+                &position_deletes,
+            )?;
             // merge the row selection from the delete files with the row selection
             // from the filter predicate, if there is one from the filter predicate
             row_selection = match row_selection {

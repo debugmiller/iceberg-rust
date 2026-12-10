@@ -28,6 +28,7 @@ use crate::arrow::reader::ParquetReadOptions;
 use crate::arrow::record_batch_transformer::RecordBatchTransformerBuilder;
 use crate::arrow::scan_metrics::ScanMetrics;
 use crate::arrow::schema::try_get_field_id_from_metadata;
+use crate::delete_vector::DeleteVector;
 use crate::io::FileIO;
 use crate::scan::{ArrowRecordBatchStream, FileScanTaskDeleteFile};
 use crate::spec::{Schema, SchemaRef, prune_columns};
@@ -45,6 +46,31 @@ pub trait DeleteFileLoader {
         task: &FileScanTaskDeleteFile,
         schema: SchemaRef,
     ) -> Result<ArrowRecordBatchStream>;
+}
+
+/// Delete Loader
+#[async_trait::async_trait]
+pub trait DeleteLoader: Send + Sync {
+    /// The rows deleted from `data_file_path` by the given position delete files and deletion vectors,
+    /// merged into one vector. Entries for other data files are ignored.
+    ///
+    /// Java: `PositionDeleteIndex loadPositionDeletes(Iterable<DeleteFile>, CharSequence filePath)`
+    async fn load_position_deletes(
+        &self,
+        delete_files: &[FileScanTaskDeleteFile],
+        data_file_path: &str,
+    ) -> Result<Arc<DeleteVector>>;
+
+    /// The deleted keys of the given equality delete files, read under `projection` (their equality
+    /// fields), with schema evolution applied. Callers group delete files by `equality_ids()`, as Java's
+    /// `DeleteFilter` does, and call this once per group.
+    ///
+    /// Java: `StructLikeSet loadEqualityDeletes(Iterable<DeleteFile>, Schema projection)`
+    async fn load_equality_deletes(
+        &self,
+        delete_files: &[FileScanTaskDeleteFile],
+        projection: SchemaRef,
+    ) -> Result<Vec<RecordBatch>>;
 }
 
 #[derive(Clone, Debug)]

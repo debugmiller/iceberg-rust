@@ -18,15 +18,16 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use arrow_array::{Array, ArrayRef, Int64Array, StringArray, StructArray};
+use arrow_array::{Array, ArrayRef, Int64Array, RecordBatch, StringArray, StructArray};
 use bytes::Bytes;
 use futures::{StreamExt, TryStreamExt};
 use tokio::sync::oneshot::{Receiver, channel};
 
 use super::delete_filter::{DeleteFilter, PosDelLoadAction, PosDelLoadGuard};
 use crate::arrow::delete_file_loader::{
-    BasicDeleteFileLoader, evolve_equality_delete_stream, validate_equality_ids,
+    BasicDeleteFileLoader, DeleteLoader, evolve_equality_delete_stream, validate_equality_ids,
 };
+use crate::arrow::delete_filter::is_equality_delete;
 use crate::arrow::scan_metrics::ScanMetrics;
 use crate::arrow::{arrow_primitive_to_literal, arrow_schema_to_schema};
 use crate::delete_vector::DeleteVector;
@@ -44,8 +45,13 @@ use crate::spec::{
 };
 use crate::{Error, ErrorKind, Result};
 
+/// Loads position and equality delete files, caching what it has loaded so that
+/// several data files sharing a delete file read it once.
+///
+/// One loader belongs to one scan: cached position deletes are merged per data
+/// file path, so a loader reused across snapshots can return deletes from both.
 #[derive(Clone, Debug)]
-pub(crate) struct CachingDeleteFileLoader {
+pub struct CachingDeleteFileLoader {
     basic_delete_file_loader: BasicDeleteFileLoader,
     concurrency_limit_data_files: usize,
     /// Shared filter state to allow caching loaded deletes across multiple
@@ -96,11 +102,9 @@ enum ParsedDeleteFileContext {
 
 #[allow(unused_variables)]
 impl CachingDeleteFileLoader {
-    pub(crate) fn new(
-        file_io: FileIO,
-        concurrency_limit_data_files: usize,
-        runtime: Runtime,
-    ) -> Self {
+    /// Creates a loader that reads delete files through `file_io`, loading at most
+    /// `concurrency_limit_data_files` of them at once on `runtime`.
+    pub fn new(file_io: FileIO, concurrency_limit_data_files: usize, runtime: Runtime) -> Self {
         let scan_metrics = ScanMetrics::new();
         CachingDeleteFileLoader {
             basic_delete_file_loader: BasicDeleteFileLoader::new(file_io, scan_metrics),
@@ -110,7 +114,9 @@ impl CachingDeleteFileLoader {
         }
     }
 
-    pub(crate) fn with_scan_metrics(mut self, scan_metrics: ScanMetrics) -> Self {
+    /// Records the bytes read from delete files in `scan_metrics`, so they are
+    /// reported with the rest of the scan.
+    pub fn with_scan_metrics(mut self, scan_metrics: ScanMetrics) -> Self {
         self.basic_delete_file_loader = BasicDeleteFileLoader::new(
             self.basic_delete_file_loader.file_io().clone(),
             scan_metrics,
@@ -189,81 +195,68 @@ impl CachingDeleteFileLoader {
         schema: SchemaRef,
     ) -> Receiver<Result<DeleteFilter>> {
         let (tx, rx) = channel();
-
-        let stream_items = delete_file_entries
-            .iter()
-            .map(|t| {
-                (
-                    t.clone(),
-                    self.basic_delete_file_loader.clone(),
-                    self.delete_filter.clone(),
-                    schema.clone(),
-                )
-            })
-            .collect::<Vec<_>>();
-        let task_stream = futures::stream::iter(stream_items);
-
-        let del_filter = self.delete_filter.clone();
-        let concurrency_limit_data_files = self.concurrency_limit_data_files;
-        let basic_delete_file_loader = self.basic_delete_file_loader.clone();
+        let this = self.clone(); // the struct already derives Clone; every field is an Arc or cheap to clone
+        let entries = delete_file_entries.to_vec();
         self.runtime.io().spawn(async move {
-            let result = async move {
-                let mut del_filter = del_filter;
-                let basic_delete_file_loader = basic_delete_file_loader.clone();
-
-                let mut results_stream = task_stream
-                    .map(move |(task, file_io, del_filter, schema)| {
-                        let basic_delete_file_loader = basic_delete_file_loader.clone();
-                        async move {
-                            Self::load_file_for_task(
-                                &task,
-                                basic_delete_file_loader.clone(),
-                                del_filter,
-                                schema,
-                            )
-                            .await
-                        }
-                    })
-                    .map(move |ctx| {
-                        Ok(async { Self::parse_file_content_for_task(ctx.await?).await })
-                    })
-                    .try_buffer_unordered(concurrency_limit_data_files);
-
-                while let Some(item) = results_stream.next().await {
-                    match item? {
-                        ParsedDeleteFileContext::DelVecs { guard, results } => {
-                            for (data_file_path, delete_vector) in results.into_iter() {
-                                del_filter.upsert_delete_vector(data_file_path, delete_vector);
-                            }
-                            // Mark the positional delete file as fully loaded so waiters can proceed
-                            guard.finish();
-                        }
-                        ParsedDeleteFileContext::DelVec {
-                            data_file_path,
-                            delete_vector,
-                        } => {
-                            del_filter.upsert_delete_vector(data_file_path, delete_vector);
-                        }
-                        ParsedDeleteFileContext::EqDel
-                        | ParsedDeleteFileContext::ExistingPosDel => {}
-                    }
-                }
-
-                Ok(del_filter)
-            }
-            .await;
-
+            let result = this
+                .load_into_filter(&entries, Some(schema))
+                .await
+                .map(|()| this.delete_filter.clone());
             let _ = tx.send(result);
         });
-
         rx
+    }
+
+    /// Loads the given delete files into the shared filter.
+    async fn load_into_filter(
+        &self,
+        delete_file_entries: &[FileScanTaskDeleteFile],
+        schema: Option<SchemaRef>,
+    ) -> Result<()> {
+        let mut results = futures::stream::iter(delete_file_entries.to_vec())
+            .map(|task| {
+                let schema = schema.clone();
+                async move {
+                    let ctx = Self::load_file_for_task(
+                        &task,
+                        self.basic_delete_file_loader.clone(),
+                        self.delete_filter.clone(),
+                        schema,
+                    )
+                    .await?;
+                    Self::parse_file_content_for_task(ctx).await
+                }
+            })
+            .buffer_unordered(self.concurrency_limit_data_files);
+
+        while let Some(item) = results.next().await {
+            match item? {
+                ParsedDeleteFileContext::DelVecs { guard, results } => {
+                    for (data_file_path, delete_vector) in results.into_iter() {
+                        self.delete_filter
+                            .upsert_delete_vector(data_file_path, delete_vector);
+                    }
+                    // Mark the positional delete file as fully loaded so waiters can proceed
+                    guard.finish();
+                }
+                ParsedDeleteFileContext::DelVec {
+                    data_file_path,
+                    delete_vector,
+                } => {
+                    self.delete_filter
+                        .upsert_delete_vector(data_file_path, delete_vector);
+                }
+                ParsedDeleteFileContext::EqDel | ParsedDeleteFileContext::ExistingPosDel => {}
+            }
+        }
+        Ok(())
     }
 
     async fn load_file_for_task(
         task: &FileScanTaskDeleteFile,
         basic_delete_file_loader: BasicDeleteFileLoader,
         del_filter: DeleteFilter,
-        schema: SchemaRef,
+        schema: Option<SchemaRef>,
     ) -> Result<DeleteFileContext> {
         match task.file_type() {
             DataContentType::PositionDeletes => {
@@ -308,6 +301,12 @@ impl CachingDeleteFileLoader {
             }
 
             DataContentType::EqualityDeletes => {
+                let Some(schema) = schema else {
+                    return Err(Error::new(
+                        ErrorKind::Unexpected,
+                        "equality delete loaded without a schema",
+                    ));
+                };
                 let equality_ids_vec = task.equality_ids().unwrap().to_vec();
                 // Check the ids before claiming the load, so this error does not leave the file
                 // `Loading` for later reads of it.
@@ -679,6 +678,92 @@ impl CachingDeleteFileLoader {
             Some(p) => Ok(p),
             None => Ok(AlwaysTrue),
         }
+    }
+}
+
+#[async_trait::async_trait]
+impl DeleteLoader for CachingDeleteFileLoader {
+    async fn load_position_deletes(
+        &self,
+        delete_files: &[FileScanTaskDeleteFile],
+        data_file_path: &str,
+    ) -> Result<Arc<DeleteVector>> {
+        // Accept a task's whole delete list; equality deletes are someone else's job.
+        let position_files: Vec<_> = delete_files
+            .iter()
+            .filter(|f| !is_equality_delete(f))
+            .cloned()
+            .collect();
+        self.load_into_filter(&position_files, None).await?;
+
+        let vector = match self
+            .delete_filter
+            .get_delete_vector_for_path(data_file_path)
+        {
+            Some(shared) => shared
+                .lock()
+                .map_err(|_| Error::new(ErrorKind::Unexpected, "delete vector lock poisoned"))?
+                .clone(),
+            None => DeleteVector::default(),
+        };
+        Ok(Arc::new(vector))
+    }
+
+    async fn load_equality_deletes(
+        &self,
+        delete_files: &[FileScanTaskDeleteFile],
+        projection: SchemaRef,
+    ) -> Result<Vec<RecordBatch>> {
+        let ids: Vec<i32> = projection
+            .as_struct()
+            .fields()
+            .iter()
+            .map(|f| f.id)
+            .collect();
+        let expected: HashSet<i32> = ids.iter().copied().collect();
+
+        for f in delete_files {
+            let file_ids = f.equality_ids().ok_or_else(|| {
+                Error::new(
+                    ErrorKind::DataInvalid,
+                    format!("{} is not an equality delete file", f.file_path()),
+                )
+            })?;
+            if file_ids.iter().copied().collect::<HashSet<_>>() != expected {
+                return Err(Error::new(
+                    ErrorKind::DataInvalid,
+                    format!(
+                        "{} deletes on field ids {file_ids:?}, not the projection's {ids:?}; group files by equality_ids",
+                        f.file_path()
+                    ),
+                ));
+            }
+        }
+
+        let batches: Vec<Vec<RecordBatch>> = futures::stream::iter(delete_files.to_vec())
+            .map(|f| {
+                let projection = projection.clone();
+                let ids = &ids;
+                async move {
+                    let stream = self
+                        .basic_delete_file_loader
+                        .parquet_to_batch_stream(
+                            f.file_path(),
+                            f.file_size_in_bytes(),
+                            f.key_metadata(),
+                        )
+                        .await?;
+                    BasicDeleteFileLoader::evolve_schema(stream, projection, ids)
+                        .await?
+                        .try_collect::<Vec<_>>()
+                        .await
+                }
+            })
+            .buffer_unordered(self.concurrency_limit_data_files)
+            .try_collect()
+            .await?;
+
+        Ok(batches.into_iter().flatten().collect())
     }
 }
 
@@ -2265,7 +2350,8 @@ mod tests {
                 loader.delete_filter.clone(),
             );
             let mut waiter: futures::future::BoxFuture<'static, _> = Box::pin(async move {
-                CachingDeleteFileLoader::load_file_for_task(&pos_del, basic, filter, schema).await
+                CachingDeleteFileLoader::load_file_for_task(&pos_del, basic, filter, Some(schema))
+                    .await
             });
             assert!(futures::poll!(&mut waiter).is_pending());
             pending.push(waiter);
