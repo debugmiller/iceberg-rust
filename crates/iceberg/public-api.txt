@@ -5,10 +5,10 @@ pub trait iceberg::arrow::delete_file_loader::DeleteFileLoader
 pub fn iceberg::arrow::delete_file_loader::DeleteFileLoader::read_delete_file<'life0, 'life1, 'async_trait>(&'life0 self, task: &'life1 iceberg::scan::FileScanTaskDeleteFile, schema: iceberg::spec::SchemaRef) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = iceberg::Result<iceberg::scan::ArrowRecordBatchStream>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
 pub trait iceberg::arrow::delete_file_loader::DeleteLoader: core::marker::Send + core::marker::Sync
 pub fn iceberg::arrow::delete_file_loader::DeleteLoader::load_equality_deletes<'life0, 'life1, 'async_trait>(&'life0 self, delete_files: &'life1 [iceberg::scan::FileScanTaskDeleteFile], projection: iceberg::spec::SchemaRef) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = iceberg::Result<alloc::vec::Vec<arrow_array::record_batch::RecordBatch>>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
-pub fn iceberg::arrow::delete_file_loader::DeleteLoader::load_position_deletes<'life0, 'life1, 'life2, 'async_trait>(&'life0 self, delete_files: &'life1 [iceberg::scan::FileScanTaskDeleteFile], data_file_path: &'life2 str) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = iceberg::Result<alloc::sync::Arc<iceberg::delete_vector::DeleteVector>>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait, 'life2: 'async_trait
+pub fn iceberg::arrow::delete_file_loader::DeleteLoader::load_position_deletes<'life0, 'life1, 'life2, 'async_trait>(&'life0 self, delete_files: &'life1 [iceberg::scan::FileScanTaskDeleteFile], data_file_path: &'life2 str) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = iceberg::Result<iceberg::delete_vector::DeleteVector>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait, 'life2: 'async_trait
 impl iceberg::arrow::delete_file_loader::DeleteLoader for iceberg::arrow::CachingDeleteFileLoader
 pub fn iceberg::arrow::CachingDeleteFileLoader::load_equality_deletes<'life0, 'life1, 'async_trait>(&'life0 self, delete_files: &'life1 [iceberg::scan::FileScanTaskDeleteFile], projection: iceberg::spec::SchemaRef) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = iceberg::Result<alloc::vec::Vec<arrow_array::record_batch::RecordBatch>>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
-pub fn iceberg::arrow::CachingDeleteFileLoader::load_position_deletes<'life0, 'life1, 'life2, 'async_trait>(&'life0 self, delete_files: &'life1 [iceberg::scan::FileScanTaskDeleteFile], data_file_path: &'life2 str) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = iceberg::Result<alloc::sync::Arc<iceberg::delete_vector::DeleteVector>>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait, 'life2: 'async_trait
+pub fn iceberg::arrow::CachingDeleteFileLoader::load_position_deletes<'life0, 'life1, 'life2, 'async_trait>(&'life0 self, delete_files: &'life1 [iceberg::scan::FileScanTaskDeleteFile], data_file_path: &'life2 str) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = iceberg::Result<iceberg::delete_vector::DeleteVector>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait, 'life2: 'async_trait
 pub mod iceberg::arrow::partition_value_calculator
 pub struct iceberg::arrow::partition_value_calculator::PartitionValueCalculator
 impl iceberg::arrow::PartitionValueCalculator
@@ -104,7 +104,6 @@ impl<'de> serde_core::de::Deserialize<'de> for iceberg::arrow::ArrowReaderOption
 pub fn iceberg::arrow::ArrowReaderOptions::deserialize<__D>(__deserializer: __D) -> core::result::Result<Self, <__D as serde_core::de::Deserializer>::Error> where __D: serde_core::de::Deserializer<'de>
 pub struct iceberg::arrow::CachingDeleteFileLoader
 impl iceberg::arrow::CachingDeleteFileLoader
-pub fn iceberg::arrow::CachingDeleteFileLoader::new(file_io: iceberg::io::FileIO, concurrency_limit_data_files: usize, runtime: iceberg::Runtime) -> Self
 pub fn iceberg::arrow::CachingDeleteFileLoader::with_scan_metrics(self, scan_metrics: iceberg::scan::ScanMetrics) -> Self
 impl core::clone::Clone for iceberg::arrow::CachingDeleteFileLoader
 pub fn iceberg::arrow::CachingDeleteFileLoader::clone(&self) -> iceberg::arrow::CachingDeleteFileLoader
@@ -112,7 +111,7 @@ impl core::fmt::Debug for iceberg::arrow::CachingDeleteFileLoader
 pub fn iceberg::arrow::CachingDeleteFileLoader::fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl iceberg::arrow::delete_file_loader::DeleteLoader for iceberg::arrow::CachingDeleteFileLoader
 pub fn iceberg::arrow::CachingDeleteFileLoader::load_equality_deletes<'life0, 'life1, 'async_trait>(&'life0 self, delete_files: &'life1 [iceberg::scan::FileScanTaskDeleteFile], projection: iceberg::spec::SchemaRef) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = iceberg::Result<alloc::vec::Vec<arrow_array::record_batch::RecordBatch>>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
-pub fn iceberg::arrow::CachingDeleteFileLoader::load_position_deletes<'life0, 'life1, 'life2, 'async_trait>(&'life0 self, delete_files: &'life1 [iceberg::scan::FileScanTaskDeleteFile], data_file_path: &'life2 str) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = iceberg::Result<alloc::sync::Arc<iceberg::delete_vector::DeleteVector>>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait, 'life2: 'async_trait
+pub fn iceberg::arrow::CachingDeleteFileLoader::load_position_deletes<'life0, 'life1, 'life2, 'async_trait>(&'life0 self, delete_files: &'life1 [iceberg::scan::FileScanTaskDeleteFile], data_file_path: &'life2 str) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = iceberg::Result<iceberg::delete_vector::DeleteVector>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait, 'life2: 'async_trait
 pub struct iceberg::arrow::ManifestEntryBatchReader<B: core::convert::AsRef<[u8]>>
 impl<B: core::convert::AsRef<[u8]>> iceberg::arrow::ManifestEntryBatchReader<B>
 pub fn iceberg::arrow::ManifestEntryBatchReader<B>::schema(&self) -> arrow_schema::schema::SchemaRef
@@ -311,8 +310,6 @@ pub fn iceberg::delete_vector::DeleteVector::is_empty(&self) -> bool
 pub fn iceberg::delete_vector::DeleteVector::iter(&self) -> iceberg::delete_vector::DeleteVectorIterator<'_>
 pub fn iceberg::delete_vector::DeleteVector::len(&self) -> u64
 pub fn iceberg::delete_vector::DeleteVector::new(roaring_treemap: roaring::treemap::RoaringTreemap) -> iceberg::delete_vector::DeleteVector
-impl core::clone::Clone for iceberg::delete_vector::DeleteVector
-pub fn iceberg::delete_vector::DeleteVector::clone(&self) -> iceberg::delete_vector::DeleteVector
 impl core::default::Default for iceberg::delete_vector::DeleteVector
 pub fn iceberg::delete_vector::DeleteVector::default() -> iceberg::delete_vector::DeleteVector
 impl core::fmt::Debug for iceberg::delete_vector::DeleteVector
@@ -3528,6 +3525,7 @@ pub struct iceberg::table::Table
 impl iceberg::table::Table
 pub fn iceberg::table::Table::builder() -> iceberg::table::TableBuilder
 pub fn iceberg::table::Table::current_schema_ref(&self) -> iceberg::spec::SchemaRef
+pub fn iceberg::table::Table::delete_loader(&self) -> iceberg::arrow::CachingDeleteFileLoader
 pub fn iceberg::table::Table::encryption_manager(&self) -> core::option::Option<&alloc::sync::Arc<iceberg::encryption::EncryptionManager>>
 pub fn iceberg::table::Table::file_io(&self) -> &iceberg::io::FileIO
 pub fn iceberg::table::Table::identifier(&self) -> &iceberg::TableIdent
