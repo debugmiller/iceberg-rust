@@ -144,6 +144,7 @@ pub(crate) fn constants_map(
 /// Indicates how a particular column in a processed RecordBatch should
 /// be sourced.
 #[derive(Debug)]
+#[cfg_attr(test, derive(PartialEq))]
 pub(crate) enum ColumnSource {
     // signifies that a column should be passed through unmodified
     // from the file's RecordBatch
@@ -216,6 +217,7 @@ pub(crate) enum ColumnSource {
 /// The plan is resolved once per file, when the `BatchTransform` is built, so
 /// applying it per batch is just index lookups and array assembly.
 #[derive(Debug)]
+#[cfg_attr(test, derive(PartialEq))]
 pub(crate) enum PromotePlan {
     PassThrough,
     Cast(DataType),
@@ -244,6 +246,7 @@ pub(crate) enum PromotePlan {
 }
 
 #[derive(Debug)]
+#[cfg_attr(test, derive(PartialEq))]
 pub(crate) enum ChildPlan {
     FromSource {
         source_index: usize,
@@ -634,31 +637,60 @@ fn promote_err(array: &ArrayRef, expected: &str) -> Error {
     )
 }
 
+/// How every batch of one file is transformed.
 #[derive(Debug)]
-enum BatchTransform {
+pub(crate) struct BatchTransform {
+    kind: TransformKind,
+
+    // Every transformed RecordBatch will have the same schema. We create the
+    // target just once and cache it here. Helpfully, Arc<Schema> is needed in
+    // the constructor for RecordBatch, so we don't need an expensive copy
+    // each time we build a new RecordBatch
+    target_schema: Arc<ArrowSchema>,
+
+    // Indicates how each column in the target schema is derived. Applied only
+    // for `TransformKind::Modify`: the other kinds keep the batch's columns.
+    operations: Vec<ColumnSource>,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum TransformKind {
     // Indicates that no changes need to be performed to the RecordBatches
     // coming in from the stream and that they can be passed through
     // unmodified
     PassThrough,
 
-    Modify {
-        // Every transformed RecordBatch will have the same schema. We create the
-        // target just once and cache it here. Helpfully, Arc<Schema> is needed in
-        // the constructor for RecordBatch, so we don't need an expensive copy
-        // each time we build a new RecordBatch
-        target_schema: Arc<ArrowSchema>,
-
-        // Indicates how each column in the target schema is derived.
-        operations: Vec<ColumnSource>,
-    },
+    Modify,
 
     // Sometimes only the schema will need modifying, for example when
     // the column names have changed vs the file, but not the column types.
     // we can avoid a heap allocation per RecordBach in this case by retaining
     // the existing column Vec.
-    ModifySchema {
-        target_schema: Arc<ArrowSchema>,
-    },
+    ModifySchema,
+}
+
+impl BatchTransform {
+    /// A transform that keeps every column of the batch, in order.
+    fn keeping_columns(kind: TransformKind, target_schema: Arc<ArrowSchema>) -> Self {
+        let operations = (0..target_schema.fields().len())
+            .map(|source_index| ColumnSource::PassThrough { source_index })
+            .collect();
+        Self {
+            kind,
+            target_schema,
+            operations,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn target_schema(&self) -> &ArrowSchemaRef {
+        &self.target_schema
+    }
+
+    #[cfg(test)]
+    pub(crate) fn columns(&self) -> &[ColumnSource] {
+        &self.operations
+    }
 }
 
 #[derive(Debug)]
@@ -855,15 +887,34 @@ impl RecordBatchTransformerBuilder {
         self
     }
 
+    /// Builds a transformer that plans its transform from the schema of the first batch.
     pub(crate) fn build(self) -> RecordBatchTransformer {
         RecordBatchTransformer {
-            snapshot_schema: self.snapshot_schema,
-            projected_iceberg_field_ids: self.projected_iceberg_field_ids,
             constant_fields: self.constant_fields,
-            virtual_fields: self.virtual_fields,
-            row_id: self.row_id,
-            batch_transform: None,
+            state: TransformState::Lazy(LazyPlan {
+                snapshot_schema: self.snapshot_schema,
+                projected_iceberg_field_ids: self.projected_iceberg_field_ids,
+                virtual_fields: self.virtual_fields,
+                row_id: self.row_id,
+            }),
         }
+    }
+
+    /// Plans the transform of batches with schema `source_schema`.
+    pub(crate) fn plan(&self, source_schema: &ArrowSchemaRef) -> Result<BatchTransform> {
+        RecordBatchTransformer::generate_batch_transform(
+            source_schema,
+            &self.snapshot_schema,
+            &self.projected_iceberg_field_ids,
+            &self.constant_fields,
+            &self.virtual_fields,
+            self.row_id,
+        )
+    }
+
+    /// Returns the per-file constants, consuming the builder.
+    pub(crate) fn into_constants(self) -> HashMap<i32, ColumnConstant> {
+        self.constant_fields
     }
 }
 
@@ -899,10 +950,30 @@ impl RecordBatchTransformerBuilder {
 /// - Java: core/src/main/java/org/apache/iceberg/util/PartitionUtil.java (partition constants)
 #[derive(Debug)]
 pub(crate) struct RecordBatchTransformer {
-    snapshot_schema: Arc<IcebergSchema>,
-    projected_iceberg_field_ids: Vec<i32>,
     // Unified map of all per-file constant columns (metadata, identity partition, _partition struct).
     constant_fields: HashMap<i32, ColumnConstant>,
+
+    state: TransformState,
+}
+
+#[derive(Debug)]
+enum TransformState {
+    // BatchTransform gets lazily constructed based on the schema of
+    // the first RecordBatch we receive from the file
+    Lazy(LazyPlan),
+
+    Planned {
+        transform: BatchTransform,
+        // Set when the transform was planned before reading: the schema the first
+        // batch must have, or the planned column indices would be wrong.
+        unchecked_source_schema: Option<ArrowSchemaRef>,
+    },
+}
+
+#[derive(Debug)]
+struct LazyPlan {
+    snapshot_schema: Arc<IcebergSchema>,
+    projected_iceberg_field_ids: Vec<i32>,
 
     // Field IDs whose data is delivered by the source batch as an arrow-rs virtual column
     // (e.g. _pos via RowNumber). These fields bypass the snapshot-schema lookup and the
@@ -910,53 +981,90 @@ pub(crate) struct RecordBatchTransformer {
     virtual_fields: HashSet<i32>,
 
     row_id: Option<RowIdLineage>,
-
-    // BatchTransform gets lazily constructed based on the schema of
-    // the first RecordBatch we receive from the file
-    batch_transform: Option<BatchTransform>,
 }
 
 impl RecordBatchTransformer {
+    /// A transformer for batches with schema `source_schema`, for which `transform` and
+    /// `constant_fields` were planned.
+    pub(crate) fn new_planned(
+        source_schema: ArrowSchemaRef,
+        transform: BatchTransform,
+        constant_fields: HashMap<i32, ColumnConstant>,
+    ) -> Self {
+        Self {
+            constant_fields,
+            state: TransformState::Planned {
+                transform,
+                unchecked_source_schema: Some(source_schema),
+            },
+        }
+    }
+
     pub(crate) fn process_record_batch(
         &mut self,
         record_batch: RecordBatch,
     ) -> Result<RecordBatch> {
-        Ok(match &self.batch_transform {
-            Some(BatchTransform::PassThrough) => record_batch,
-            Some(BatchTransform::Modify {
-                target_schema,
-                operations,
-            }) => {
+        let (transform, unchecked_source_schema) = match &mut self.state {
+            TransformState::Planned {
+                transform,
+                unchecked_source_schema,
+            } => (transform, unchecked_source_schema),
+            TransformState::Lazy(lazy) => {
+                let transform = Self::generate_batch_transform(
+                    record_batch.schema_ref(),
+                    lazy.snapshot_schema.as_ref(),
+                    &lazy.projected_iceberg_field_ids,
+                    &self.constant_fields,
+                    &lazy.virtual_fields,
+                    lazy.row_id,
+                )?;
+                self.state = TransformState::Planned {
+                    transform,
+                    unchecked_source_schema: None,
+                };
+                return self.process_record_batch(record_batch);
+            }
+        };
+
+        if let Some(source_schema) = unchecked_source_schema {
+            if !has_planned_columns(record_batch.schema_ref(), source_schema) {
+                return Err(Error::new(
+                    ErrorKind::Unexpected,
+                    format!(
+                        "record batch schema {} does not match the planned read schema {}",
+                        record_batch.schema_ref(),
+                        source_schema
+                    ),
+                ));
+            }
+            *unchecked_source_schema = None;
+        }
+
+        Ok(match transform.kind {
+            TransformKind::PassThrough => record_batch,
+            TransformKind::Modify => {
                 let options = RecordBatchOptions::default()
                     .with_match_field_names(false)
                     .with_row_count(Some(record_batch.num_rows()));
                 RecordBatch::try_new_with_options(
-                    Arc::clone(target_schema),
-                    self.transform_columns(record_batch.columns(), operations)?,
+                    Arc::clone(&transform.target_schema),
+                    Self::transform_columns(
+                        &self.constant_fields,
+                        record_batch.columns(),
+                        &transform.operations,
+                    )?,
                     &options,
                 )?
             }
-            Some(BatchTransform::ModifySchema { target_schema }) => {
+            TransformKind::ModifySchema => {
                 let options = RecordBatchOptions::default()
                     .with_match_field_names(false)
                     .with_row_count(Some(record_batch.num_rows()));
                 RecordBatch::try_new_with_options(
-                    Arc::clone(target_schema),
+                    Arc::clone(&transform.target_schema),
                     record_batch.columns().to_vec(),
                     &options,
                 )?
-            }
-            None => {
-                self.batch_transform = Some(Self::generate_batch_transform(
-                    record_batch.schema_ref(),
-                    self.snapshot_schema.as_ref(),
-                    &self.projected_iceberg_field_ids,
-                    &self.constant_fields,
-                    &self.virtual_fields,
-                    self.row_id,
-                )?);
-
-                self.process_record_batch(record_batch)?
             }
         })
     }
@@ -1083,12 +1191,21 @@ impl RecordBatchTransformer {
         match comparison {
             SchemaComparison::Equivalent => Ok(
                 match Self::with_variant_extensions(source_schema, &target_schema) {
-                    Some(target_schema) => BatchTransform::ModifySchema { target_schema },
-                    None => BatchTransform::PassThrough,
+                    Some(target_schema) => {
+                        BatchTransform::keeping_columns(TransformKind::ModifySchema, target_schema)
+                    }
+                    None => BatchTransform::keeping_columns(
+                        TransformKind::PassThrough,
+                        Arc::clone(source_schema),
+                    ),
                 },
             ),
-            SchemaComparison::NameChangesOnly => Ok(BatchTransform::ModifySchema { target_schema }),
-            SchemaComparison::Different => Ok(BatchTransform::Modify {
+            SchemaComparison::NameChangesOnly => Ok(BatchTransform::keeping_columns(
+                TransformKind::ModifySchema,
+                target_schema,
+            )),
+            SchemaComparison::Different => Ok(BatchTransform {
+                kind: TransformKind::Modify,
                 operations: Self::generate_transform_operations(
                     source_schema,
                     snapshot_schema,
@@ -1435,7 +1552,7 @@ impl RecordBatchTransformer {
     }
 
     fn transform_columns(
-        &self,
+        constant_fields: &HashMap<i32, ColumnConstant>,
         columns: &[Arc<dyn ArrowArray>],
         operations: &[ColumnSource],
     ) -> Result<Vec<Arc<dyn ArrowArray>>> {
@@ -1463,7 +1580,7 @@ impl RecordBatchTransformer {
                     ColumnSource::ConstantLookup {
                         field_id,
                         target_type,
-                    } => match self.constant_fields.get(field_id) {
+                    } => match constant_fields.get(field_id) {
                         Some(ColumnConstant::Scalar(datum)) => {
                             Self::create_column(target_type, Some(datum.literal()), num_rows)?
                         }
@@ -1490,7 +1607,7 @@ impl RecordBatchTransformer {
                         target_type,
                     } => {
                         let Some(ColumnConstant::CoalesceLastUpdatedSeq(datum)) =
-                            self.constant_fields.get(field_id)
+                            constant_fields.get(field_id)
                         else {
                             return Err(Error::new(
                                 ErrorKind::Unexpected,
@@ -1615,6 +1732,15 @@ impl RecordBatchTransformer {
             None,
         )?))
     }
+}
+
+/// Whether `batch` has the columns a transform was planned for: the same field ids and types,
+/// ignoring names, nullability and the metadata of nested fields.
+fn has_planned_columns(batch: &ArrowSchema, planned: &ArrowSchema) -> bool {
+    batch.fields().len() == planned.fields().len()
+        && batch.fields().iter().zip(planned.fields()).all(|(b, p)| {
+            parsed_field_id(b) == parsed_field_id(p) && b.data_type().equals_datatype(p.data_type())
+        })
 }
 
 /// Builds the `_row_id` column.
@@ -4436,6 +4562,66 @@ mod test {
             .unwrap();
         assert!(month_col.is_null(0));
         assert!(month_col.is_null(1));
+    }
+
+    fn planned_for_column_a(read_schema: Arc<ArrowSchema>) -> RecordBatchTransformer {
+        let schema = Schema::builder()
+            .with_fields(vec![
+                NestedField::optional(1, "a", Type::Primitive(PrimitiveType::Int)).into(),
+            ])
+            .build()
+            .unwrap();
+        let builder = RecordBatchTransformerBuilder::new(Arc::new(schema), &[1]);
+        let transform = builder.plan(&read_schema).unwrap();
+        RecordBatchTransformer::new_planned(read_schema, transform, builder.into_constants())
+    }
+
+    #[test]
+    fn planned_transformer_rejects_batch_of_other_columns() {
+        let mut transformer =
+            planned_for_column_a(Arc::new(ArrowSchema::new(vec![field_with_id(
+                "a",
+                DataType::Int32,
+                true,
+                1,
+            )])));
+        let batch = RecordBatch::try_new(
+            Arc::new(ArrowSchema::new(vec![field_with_id(
+                "a",
+                DataType::Int32,
+                true,
+                2,
+            )])),
+            vec![Arc::new(Int32Array::from(vec![1])) as ArrayRef],
+        )
+        .unwrap();
+
+        let err = transformer.process_record_batch(batch).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Unexpected);
+    }
+
+    #[test]
+    fn planned_transformer_accepts_batch_differing_in_nullability_and_metadata() {
+        let mut transformer =
+            planned_for_column_a(Arc::new(ArrowSchema::new(vec![field_with_id(
+                "a",
+                DataType::Int32,
+                true,
+                1,
+            )])));
+        let field = field_with_id("a", DataType::Int32, false, 1);
+        let mut metadata = field.metadata().clone();
+        metadata.insert("other".to_string(), "value".to_string());
+        let batch = RecordBatch::try_new(
+            Arc::new(ArrowSchema::new(vec![field.with_metadata(metadata)])),
+            vec![Arc::new(Int32Array::from(vec![1, 2])) as ArrayRef],
+        )
+        .unwrap();
+
+        let result = transformer.process_record_batch(batch).unwrap();
+        assert_eq!(result.columns(), &[
+            Arc::new(Int32Array::from(vec![1, 2])) as ArrayRef
+        ]);
     }
 
     mod row_id {
