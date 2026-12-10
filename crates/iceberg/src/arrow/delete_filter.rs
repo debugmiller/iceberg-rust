@@ -322,11 +322,7 @@ impl DeleteFilter {
         Ok(Some(bound_predicate))
     }
 
-    pub(crate) fn upsert_delete_vector(
-        &mut self,
-        data_file_path: String,
-        delete_vector: DeleteVector,
-    ) {
+    pub(crate) fn upsert_delete_vector(&self, data_file_path: String, delete_vector: DeleteVector) {
         let mut state = self.state.write().unwrap();
 
         let Some(entry) = state.delete_vectors.get_mut(&data_file_path) else {
