@@ -78,10 +78,14 @@ fn field_with_id(
 ///
 /// Matches Java's `PartitionUtil.constantsMap()` which filters `if (field.transform().isIdentity())`.
 ///
+/// # Errors
+///
+/// Returns an error if an identity-partitioned field or its value is not primitive.
+///
 /// # References
-/// - Spec: https://iceberg.apache.org/spec/#column-projection
+/// - Spec: <https://iceberg.apache.org/spec/#column-projection>
 /// - Java: core/src/main/java/org/apache/iceberg/util/PartitionUtil.java:constantsMap()
-pub(crate) fn constants_map(
+pub fn constants_map(
     partition_spec: &PartitionSpec,
     partition_data: &Struct,
     schema: &IcebergSchema,
@@ -141,64 +145,78 @@ pub(crate) fn constants_map(
     Ok(constants)
 }
 
-/// Indicates how a particular column in a processed RecordBatch should
-/// be sourced.
+/// Where one output column of a data file comes from, as planned by
+/// [`FileColumnPlan`](crate::arrow::FileColumnPlan).
+///
+/// Indexes point into the batches read with
+/// [`FileColumnPlan::read_schema`](crate::arrow::FileColumnPlan::read_schema), and field ids
+/// into [`FileColumnPlan::constants`](crate::arrow::FileColumnPlan::constants).
 #[derive(Debug)]
 #[cfg_attr(test, derive(PartialEq))]
-pub(crate) enum ColumnSource {
-    // signifies that a column should be passed through unmodified
-    // from the file's RecordBatch
+#[non_exhaustive]
+pub enum ColumnSource {
+    /// The column read from the file, unmodified.
+    #[non_exhaustive]
     PassThrough {
+        /// Index of the column in the read batch.
         source_index: usize,
     },
 
-    // signifies that a column from the file's RecordBatch has undergone
-    // type promotion so the source column with the given index needs
-    // to be promoted according to the given plan
+    /// A column read from the file whose type was promoted, or whose nested fields
+    /// changed, since the file was written.
+    #[non_exhaustive]
     Promote {
+        /// How to convert the read column to the output type.
         plan: PromotePlan,
+        /// Index of the column in the read batch.
         source_index: usize,
     },
 
-    // Materializes a column by looking up its per-file constant in the
-    // transformer's `constant_fields` map by `field_id`, producing a column of
-    // `target_type`. Handles the three non-coalesce `ColumnConstant` variants:
-    // scalar values (`_file`, `_spec_id`, identity partitions), the `_partition`
-    // struct, and all-null metadata columns. The coalesce variant routes to
-    // `Coalesce` instead. Resolved at apply time rather than baking the value here.
+    /// A per-file constant: a scalar ([`ColumnConstant::Scalar`]: `_file`, `_spec_id`,
+    /// identity partition values), the `_partition` struct ([`ColumnConstant::Struct`]),
+    /// or an all-null metadata column ([`ColumnConstant::Null`]).
+    #[non_exhaustive]
     ConstantLookup {
+        /// The field id of the column's entry in the constants.
         field_id: i32,
+        /// The output type. Not used for a struct constant, which carries its own fields.
         target_type: DataType,
     },
 
-    // Inserts a schema-evolution default value (the field's `initial_default`,
-    // or null for an absent optional field). Distinct from `ConstantLookup`:
-    // this value comes from the table schema, not the per-file constant map.
+    /// A field absent from the file: its `initial-default`, or null for an optional field.
+    /// The value comes from the table schema, not from the per-file constants.
+    #[non_exhaustive]
     Add {
+        /// The output type.
         target_type: DataType,
+        /// The value of every row, or `None` for null.
         value: Option<PrimitiveLiteral>,
     },
 
-    // A metadata column read from the file and coalesced with a per-file
-    // fallback looked up in `constant_fields` by `field_id`: the source column's
-    // value where non-null, else the fallback constant. The entry at `field_id`
-    // must be a `ColumnConstant::CoalesceLastUpdatedSeq` (the apply arm rejects
-    // any other variant). Used for `_last_updated_sequence_number` when the file
-    // physically carries the per-row column. The result is cast to `target_type`
-    // so it matches the (run-end-encoded) type the constant and null paths
-    // produce for the column.
+    /// A metadata column read from the file and coalesced with a per-file fallback: the
+    /// read value where non-null, else the [`ColumnConstant::CoalesceLastUpdatedSeq`]
+    /// value. Used for `_last_updated_sequence_number` when the file stores it.
+    #[non_exhaustive]
     Coalesce {
+        /// The field id of the fallback's entry in the constants.
         field_id: i32,
+        /// Index of the stored column in the read batch.
         source_index: usize,
+        /// The output type, run-end encoded like the constant and null forms of the column.
         target_type: DataType,
     },
 
-    // The `_row_id` metadata column: all null when `first_row_id` is `None`
-    // (matching Java `ValueReaders.rowIds`); otherwise the stored value where it
-    // is non-null, else `first_row_id` plus the row number.
+    /// The `_row_id` metadata column: all null when `first_row_id` is `None` (matching
+    /// Java `ValueReaders.rowIds`); otherwise the stored value where it is non-null, else
+    /// `first_row_id` plus the row's position in the file.
+    #[non_exhaustive]
     RowId {
+        /// Index of the `_pos` row number column in the read batch. Set when
+        /// `first_row_id` is.
         row_number_index: Option<usize>,
+        /// Index of the `_row_id` column stored in the file, if it is read.
         stored_index: Option<usize>,
+        /// The data file's first row id.
         first_row_id: Option<i64>,
     },
     // The iceberg spec refers to other permissible schema evolution actions
@@ -211,6 +229,29 @@ pub(crate) enum ColumnSource {
     // post-processing step by using the projection mask.
 }
 
+/// How a column read from the file is converted to its output type: a cast, or a rewrite
+/// of a nested type that matches fields by id, as iceberg-java's nested readers do.
+#[derive(Debug)]
+#[cfg_attr(test, derive(PartialEq))]
+pub struct PromotePlan(pub(crate) PromoteStep);
+
+impl PromotePlan {
+    /// Whether the conversion is a cast of the whole column to the output type, which an
+    /// engine can apply with its own cast instead of [`Self::apply`].
+    pub fn is_cast(&self) -> bool {
+        matches!(self.0, PromoteStep::Cast(_))
+    }
+
+    /// Converts a column read from the file to the output type.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `array` does not have the source type the plan was built for.
+    pub fn apply(&self, array: &ArrayRef) -> Result<ArrayRef> {
+        self.0.apply(array)
+    }
+}
+
 /// Reconciles a source array to the target type by matching nested fields on
 /// field id rather than position, mirroring iceberg-java's nested readers.
 ///
@@ -218,47 +259,70 @@ pub(crate) enum ColumnSource {
 /// applying it per batch is just index lookups and array assembly.
 #[derive(Debug)]
 #[cfg_attr(test, derive(PartialEq))]
-pub(crate) enum PromotePlan {
+pub(crate) enum PromoteStep {
+    /// The array already has the target type.
     PassThrough,
+    /// Cast the array to this type with `arrow_cast::cast`.
     Cast(DataType),
+    /// Build a struct with `fields` from `children`, keeping the source's null rows.
     Struct {
+        /// The target struct's fields.
         fields: Fields,
+        /// How each target field is built, in order.
         children: Vec<ChildPlan>,
         /// A child, or a struct below it, is `Unshred` and reads the null rows of this struct.
         unshred_below: bool,
     },
+    /// Convert each element of a list.
     List {
+        /// The target element field.
         field: FieldRef,
-        element: Box<PromotePlan>,
+        /// How each element is converted.
+        element: Box<PromoteStep>,
     },
+    /// Convert each entry of a map. Key and value are matched by position.
     Map {
+        /// The target entries field.
         field: FieldRef,
+        /// The target entry struct's fields.
         entry_fields: Fields,
+        /// How the key and the value are built.
         entries: Vec<ChildPlan>,
+        /// Whether the target map's keys are sorted.
         sorted: bool,
     },
     /// Merges the `typed_value` of a shredded variant into `value`.
     Unshred {
+        /// The unshredded variant storage type.
         target_type: DataType,
+        /// The column name, for errors.
         name: String,
+        /// The variant's field id, for errors.
         field_id: i32,
     },
 }
 
+/// How one field of a struct or map entry is built by a [`PromoteStep`].
 #[derive(Debug)]
 #[cfg_attr(test, derive(PartialEq))]
 pub(crate) enum ChildPlan {
+    /// A child of the source array, converted.
     FromSource {
+        /// Index of the child in the source struct or entry.
         source_index: usize,
-        plan: PromotePlan,
+        /// How the child is converted.
+        plan: PromoteStep,
     },
+    /// A field absent from the source: an identity partition value or null.
     Add {
+        /// The field's type.
         target_type: DataType,
+        /// The value of every row, or `None` for null.
         value: Option<PrimitiveLiteral>,
     },
 }
 
-impl PromotePlan {
+impl PromoteStep {
     /// Plans one field, dispatching on the target field so a variant is seen by its extension.
     fn build_field(
         source: &Field,
@@ -284,7 +348,7 @@ impl PromotePlan {
         validate_variant_storage(source, field_id)?;
         let (source_type, target_type) = (source.data_type(), target.data_type());
         if source_type == target_type {
-            return Ok(PromotePlan::PassThrough);
+            return Ok(PromoteStep::PassThrough);
         }
         let mismatch = || {
             invalid_data!("cannot read variant stored as {source_type:?}, expected {target_type:?}")
@@ -295,7 +359,7 @@ impl PromotePlan {
             return Err(mismatch());
         };
         if source_fields.find("typed_value").is_some() {
-            return Ok(PromotePlan::Unshred {
+            return Ok(PromoteStep::Unshred {
                 target_type: target_type.clone(),
                 name: source.name().clone(),
                 field_id,
@@ -308,9 +372,9 @@ impl PromotePlan {
                     .find(target_field.name())
                     .ok_or_else(mismatch)?;
                 let plan = if source_field.data_type() == target_field.data_type() {
-                    PromotePlan::PassThrough
+                    PromoteStep::PassThrough
                 } else {
-                    PromotePlan::Cast(target_field.data_type().clone())
+                    PromoteStep::Cast(target_field.data_type().clone())
                 };
                 Ok(ChildPlan::FromSource { source_index, plan })
             })
@@ -321,15 +385,15 @@ impl PromotePlan {
     fn new_struct(fields: Fields, children: Vec<ChildPlan>) -> Self {
         let unshred_below = children.iter().any(|child| {
             matches!(child, ChildPlan::FromSource {
-                plan: PromotePlan::Unshred { .. }
-                    | PromotePlan::Struct {
+                plan: PromoteStep::Unshred { .. }
+                    | PromoteStep::Struct {
                         unshred_below: true,
                         ..
                     },
                 ..
             })
         });
-        PromotePlan::Struct {
+        PromoteStep::Struct {
             fields,
             children,
             unshred_below,
@@ -343,7 +407,7 @@ impl PromotePlan {
         constant_fields: &HashMap<i32, ColumnConstant>,
     ) -> Result<Self> {
         if source == target {
-            return Ok(PromotePlan::PassThrough);
+            return Ok(PromoteStep::PassThrough);
         }
         match (source, target) {
             (DataType::Struct(source_fields), DataType::Struct(target_fields)) => {
@@ -360,9 +424,12 @@ impl PromotePlan {
             // A file's Arrow schema hint can give either offset width; `apply` converts it.
             // Table schemas are always `List` (`ToArrowSchemaConverter::list`).
             (
-                DataType::List(source_field) | DataType::LargeList(source_field),
+                DataType::List(source_field)
+                | DataType::LargeList(source_field)
+                | DataType::FixedSizeList(source_field, _)
+                | DataType::ListView(source_field),
                 DataType::List(target_field),
-            ) => Ok(PromotePlan::List {
+            ) => Ok(PromoteStep::List {
                 element: Box::new(Self::build_field(
                     source_field,
                     target_field,
@@ -377,7 +444,7 @@ impl PromotePlan {
                     (DataType::Struct(source_fields), DataType::Struct(target_fields))
                         if source_fields.len() == target_fields.len() =>
                     {
-                        Ok(PromotePlan::Map {
+                        Ok(PromoteStep::Map {
                             entries: source_fields
                                 .iter()
                                 .zip(target_fields.iter())
@@ -417,7 +484,7 @@ impl PromotePlan {
             | (DataType::Map(_, _), _) => {
                 Err(invalid_data!("cannot promote {source:?} to {target:?}"))
             }
-            _ => Ok(PromotePlan::Cast(target.clone())),
+            _ => Ok(PromoteStep::Cast(target.clone())),
         }
     }
 
@@ -497,7 +564,7 @@ impl PromotePlan {
             .collect()
     }
 
-    fn apply(&self, array: &ArrayRef) -> Result<ArrayRef> {
+    pub(crate) fn apply(&self, array: &ArrayRef) -> Result<ArrayRef> {
         self.apply_under(array, None)
     }
 
@@ -509,9 +576,9 @@ impl PromotePlan {
         parent_nulls: Option<&arrow_buffer::NullBuffer>,
     ) -> Result<ArrayRef> {
         match self {
-            PromotePlan::PassThrough => Ok(Arc::clone(array)),
-            PromotePlan::Cast(target_type) => Ok(cast(array.as_ref(), target_type)?),
-            PromotePlan::Struct {
+            PromoteStep::PassThrough => Ok(Arc::clone(array)),
+            PromoteStep::Cast(target_type) => Ok(cast(array.as_ref(), target_type)?),
+            PromoteStep::Struct {
                 fields,
                 children,
                 unshred_below,
@@ -531,9 +598,13 @@ impl PromotePlan {
                     child_nulls.as_ref(),
                 )?))
             }
-            PromotePlan::List { field, element } => {
+            PromoteStep::List { field, element } => {
                 let array = match array.data_type() {
-                    DataType::LargeList(f) => cast(array.as_ref(), &DataType::List(Arc::clone(f)))?,
+                    DataType::LargeList(f)
+                    | DataType::FixedSizeList(f, _)
+                    | DataType::ListView(f) => {
+                        cast(array.as_ref(), &DataType::List(Arc::clone(f)))?
+                    }
                     _ => Arc::clone(array),
                 };
                 let source = array
@@ -546,7 +617,7 @@ impl PromotePlan {
                     source.nulls().cloned(),
                 )?))
             }
-            PromotePlan::Map {
+            PromoteStep::Map {
                 field,
                 entry_fields,
                 entries,
@@ -569,7 +640,7 @@ impl PromotePlan {
                     *sorted,
                 )?))
             }
-            PromotePlan::Unshred {
+            PromoteStep::Unshred {
                 target_type,
                 name,
                 field_id,
@@ -682,12 +753,10 @@ impl BatchTransform {
         }
     }
 
-    #[cfg(test)]
     pub(crate) fn target_schema(&self) -> &ArrowSchemaRef {
         &self.target_schema
     }
 
-    #[cfg(test)]
     pub(crate) fn columns(&self) -> &[ColumnSource] {
         &self.operations
     }
@@ -728,7 +797,8 @@ struct RowIdLineage {
 /// identity partition source fields), the struct `_partition` column, an all-null
 /// column, and a per-row column coalesced with a per-file fallback.
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) enum ColumnConstant {
+#[non_exhaustive]
+pub enum ColumnConstant {
     /// A scalar constant (e.g., `_file` path, `_spec_id`, identity partition values).
     /// The Datum carries both the Iceberg type and the value.
     Scalar(Datum),
@@ -748,9 +818,9 @@ pub(crate) enum ColumnConstant {
     CoalesceLastUpdatedSeq(Datum),
 }
 
-/// Pre-computed data for a struct constant column.
+/// The value of a struct constant column: the `_partition` column.
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct StructConstant {
+pub struct StructConstant {
     fields: Fields,
     child_values: Vec<Option<PrimitiveLiteral>>,
 }
@@ -772,11 +842,13 @@ impl StructConstant {
         })
     }
 
-    pub(crate) fn fields(&self) -> &Fields {
+    /// The struct's fields.
+    pub fn fields(&self) -> &Fields {
         &self.fields
     }
 
-    pub(crate) fn child_values(&self) -> &[Option<PrimitiveLiteral>] {
+    /// The value of each field, or `None` for null.
+    pub fn child_values(&self) -> &[Option<PrimitiveLiteral>] {
         &self.child_values
     }
 }
@@ -1476,17 +1548,17 @@ impl RecordBatchTransformer {
                 let column_source = if let Some((source_field, source_index)) =
                     field_id_to_source_schema_map.get(field_id)
                 {
-                    match PromotePlan::build_field(
+                    match PromoteStep::build_field(
                         source_field,
                         target_field,
                         snapshot_schema,
                         constant_fields,
                     )? {
-                        PromotePlan::PassThrough => ColumnSource::PassThrough {
+                        PromoteStep::PassThrough => ColumnSource::PassThrough {
                             source_index: *source_index,
                         },
                         plan => ColumnSource::Promote {
-                            plan,
+                            plan: PromotePlan(plan),
                             source_index: *source_index,
                         },
                     }
@@ -1870,7 +1942,7 @@ mod test {
     use super::{field_with_id, schema_to_arrow_schema};
     use crate::ErrorKind;
     use crate::arrow::record_batch_transformer::{
-        PromotePlan, RecordBatchTransformer, RecordBatchTransformerBuilder,
+        PromotePlan, PromoteStep, RecordBatchTransformer, RecordBatchTransformerBuilder,
     };
     use crate::arrow::{DEFAULT_MAP_FIELD_NAME, VariantExtensionType, build_partition_constant};
     use crate::spec::{
@@ -1878,7 +1950,7 @@ mod test {
     };
 
     fn promote(source: &ArrayRef, target: &DataType, schema: &Schema) -> crate::Result<ArrayRef> {
-        PromotePlan::build(source.data_type(), target, schema, &HashMap::new())?.apply(source)
+        PromoteStep::build(source.data_type(), target, schema, &HashMap::new())?.apply(source)
     }
 
     fn empty_schema() -> Schema {
@@ -2243,10 +2315,23 @@ mod test {
             ),
         ] {
             let err =
-                PromotePlan::build(&source, &target, &empty_schema(), &HashMap::new()).unwrap_err();
+                PromoteStep::build(&source, &target, &empty_schema(), &HashMap::new()).unwrap_err();
             assert_eq!(err.kind(), ErrorKind::DataInvalid);
             assert!(err.to_string().contains(message), "{err}");
         }
+    }
+
+    #[test]
+    fn promote_plan_is_cast_only_for_whole_column_casts() {
+        let is_cast = |source: &DataType, target: &DataType| {
+            PromotePlan(
+                PromoteStep::build(source, target, &empty_schema(), &HashMap::new()).unwrap(),
+            )
+            .is_cast()
+        };
+
+        assert!(is_cast(&DataType::Int32, &DataType::Int64));
+        assert!(!is_cast(&unevolved_struct_type(), &evolved_struct_type()));
     }
 
     fn variant_target() -> Field {
@@ -2281,7 +2366,7 @@ mod test {
             unreachable!()
         };
 
-        let promoted = PromotePlan::build_field(
+        let promoted = PromoteStep::build_field(
             &Field::new("v", source.data_type().clone(), true),
             &target,
             &empty_schema(),
@@ -2320,7 +2405,7 @@ mod test {
             None,
         )) as ArrayRef;
 
-        let err = PromotePlan::build_field(
+        let err = PromoteStep::build_field(
             &Field::new("v", source.data_type().clone(), true),
             &variant_target(),
             &empty_schema(),
@@ -2377,7 +2462,7 @@ mod test {
                 ],
                 None,
             )) as ArrayRef;
-            PromotePlan::build_field(
+            PromoteStep::build_field(
                 &Field::new("v", source.data_type().clone(), true),
                 &variant_target(),
                 &empty_schema(),
@@ -2428,7 +2513,7 @@ mod test {
                 invalid("must be stored as a group, found Binary"),
             ),
         ] {
-            let err = PromotePlan::build_field(
+            let err = PromoteStep::build_field(
                 &Field::new("v", storage, true),
                 &variant_target(),
                 &empty_schema(),
