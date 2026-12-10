@@ -40,7 +40,7 @@ const DV_MIN_BLOB_BYTES: usize = DV_LENGTH_PREFIX_BYTES + DV_MAGIC_BYTES + DV_CR
 
 /// The deleted row positions of one data file: a set of 64-bit positions,
 /// kept as a [`RoaringTreemap`].
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default)]
 pub struct DeleteVector {
     inner: RoaringTreemap,
 }
@@ -80,6 +80,12 @@ impl DeleteVector {
             .with_source(err));
         }
         Ok(positions.len())
+    }
+
+    pub(crate) fn copy(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
+        }
     }
 
     /// How many positions are deleted.

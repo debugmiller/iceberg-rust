@@ -45,11 +45,13 @@ use crate::spec::{
 };
 use crate::{Error, ErrorKind, Result};
 
-/// Loads position and equality delete files, caching what it has loaded so that
-/// several data files sharing a delete file read it once.
+/// Loads position and equality delete files. Position delete files and deletion vectors are
+/// cached, so several data files sharing one read it once; equality delete files are read on
+/// every call.
 ///
-/// One loader belongs to one scan: cached position deletes are merged per data
-/// file path, so a loader reused across snapshots can return deletes from both.
+/// One loader belongs to one scan: cached position deletes are merged per data file path, so a
+/// loader reused across snapshots can return deletes from both. Clones share the cache. Get one
+/// from [`Table::delete_loader`](crate::table::Table::delete_loader).
 #[derive(Clone, Debug)]
 pub struct CachingDeleteFileLoader {
     basic_delete_file_loader: BasicDeleteFileLoader,
@@ -102,9 +104,11 @@ enum ParsedDeleteFileContext {
 
 #[allow(unused_variables)]
 impl CachingDeleteFileLoader {
-    /// Creates a loader that reads delete files through `file_io`, loading at most
-    /// `concurrency_limit_data_files` of them at once on `runtime`.
-    pub fn new(file_io: FileIO, concurrency_limit_data_files: usize, runtime: Runtime) -> Self {
+    pub(crate) fn new(
+        file_io: FileIO,
+        concurrency_limit_data_files: usize,
+        runtime: Runtime,
+    ) -> Self {
         let scan_metrics = ScanMetrics::new();
         CachingDeleteFileLoader {
             basic_delete_file_loader: BasicDeleteFileLoader::new(file_io, scan_metrics),
@@ -195,7 +199,7 @@ impl CachingDeleteFileLoader {
         schema: SchemaRef,
     ) -> Receiver<Result<DeleteFilter>> {
         let (tx, rx) = channel();
-        let this = self.clone(); // the struct already derives Clone; every field is an Arc or cheap to clone
+        let this = self.clone();
         let entries = delete_file_entries.to_vec();
         self.runtime.io().spawn(async move {
             let result = this
@@ -687,8 +691,7 @@ impl DeleteLoader for CachingDeleteFileLoader {
         &self,
         delete_files: &[FileScanTaskDeleteFile],
         data_file_path: &str,
-    ) -> Result<Arc<DeleteVector>> {
-        // Accept a task's whole delete list; equality deletes are someone else's job.
+    ) -> Result<DeleteVector> {
         let position_files: Vec<_> = delete_files
             .iter()
             .filter(|f| !is_equality_delete(f))
@@ -696,17 +699,16 @@ impl DeleteLoader for CachingDeleteFileLoader {
             .collect();
         self.load_into_filter(&position_files, None).await?;
 
-        let vector = match self
+        match self
             .delete_filter
             .get_delete_vector_for_path(data_file_path)
         {
-            Some(shared) => shared
+            Some(shared) => Ok(shared
                 .lock()
                 .map_err(|_| Error::new(ErrorKind::Unexpected, "delete vector lock poisoned"))?
-                .clone(),
-            None => DeleteVector::default(),
-        };
-        Ok(Arc::new(vector))
+                .copy()),
+            None => Ok(DeleteVector::default()),
+        }
     }
 
     async fn load_equality_deletes(
@@ -714,35 +716,37 @@ impl DeleteLoader for CachingDeleteFileLoader {
         delete_files: &[FileScanTaskDeleteFile],
         projection: SchemaRef,
     ) -> Result<Vec<RecordBatch>> {
-        let ids: Vec<i32> = projection
-            .as_struct()
-            .fields()
-            .iter()
-            .map(|f| f.id)
-            .collect();
-        let expected: HashSet<i32> = ids.iter().copied().collect();
-
-        for f in delete_files {
-            let file_ids = f.equality_ids().ok_or_else(|| {
+        let equality_ids = |f: &FileScanTaskDeleteFile| {
+            f.equality_ids().map(<[i32]>::to_vec).ok_or_else(|| {
                 Error::new(
                     ErrorKind::DataInvalid,
                     format!("{} is not an equality delete file", f.file_path()),
                 )
-            })?;
+            })
+        };
+        let Some(first) = delete_files.first() else {
+            return Ok(vec![]);
+        };
+        let ids = equality_ids(first)?;
+        let expected: HashSet<i32> = ids.iter().copied().collect();
+        for f in delete_files {
+            let file_ids = equality_ids(f)?;
             if file_ids.iter().copied().collect::<HashSet<_>>() != expected {
                 return Err(Error::new(
                     ErrorKind::DataInvalid,
                     format!(
-                        "{} deletes on field ids {file_ids:?}, not the projection's {ids:?}; group files by equality_ids",
+                        "{} deletes on field ids {file_ids:?}, not {ids:?}: group delete files by \
+                         equality_ids",
                         f.file_path()
                     ),
                 ));
             }
         }
+        validate_equality_ids(&projection, &ids)?;
 
         let batches: Vec<Vec<RecordBatch>> = futures::stream::iter(delete_files.to_vec())
             .map(|f| {
-                let projection = projection.clone();
+                let projection = Arc::clone(&projection);
                 let ids = &ids;
                 async move {
                     let stream = self
@@ -753,8 +757,7 @@ impl DeleteLoader for CachingDeleteFileLoader {
                             f.key_metadata(),
                         )
                         .await?;
-                    BasicDeleteFileLoader::evolve_schema(stream, projection, ids)
-                        .await?
+                    evolve_equality_delete_stream(stream, &projection, ids)?
                         .try_collect::<Vec<_>>()
                         .await
                 }
@@ -1942,16 +1945,20 @@ mod tests {
             .unwrap()
     }
 
-    fn y_z_projection() -> SchemaRef {
+    fn y_z_projection(y_name: &str) -> SchemaRef {
         Arc::new(
             Schema::builder()
                 .with_fields(vec![
-                    NestedField::optional(2, "y", Type::Primitive(PrimitiveType::Long)).into(),
+                    NestedField::optional(2, y_name, Type::Primitive(PrimitiveType::Long)).into(),
                     NestedField::optional(3, "z", Type::Primitive(PrimitiveType::Long)).into(),
                 ])
                 .build()
                 .unwrap(),
         )
+    }
+
+    fn loader() -> CachingDeleteFileLoader {
+        CachingDeleteFileLoader::new(FileIO::new_with_fs(), 10, Runtime::current())
     }
 
     #[tokio::test]
@@ -1963,8 +1970,7 @@ mod tests {
         let mut delete_files = file_scan_tasks[0].deletes().to_vec();
         delete_files.push(equality_delete_file(&eq_delete_path, vec![2, 3]));
 
-        let loader = CachingDeleteFileLoader::new(FileIO::new_with_fs(), 10, Runtime::current());
-        let deleted = loader
+        let deleted = loader()
             .load_position_deletes(&delete_files, file_scan_tasks[0].data_file_path())
             .await
             .unwrap();
@@ -1979,8 +1985,7 @@ mod tests {
         let tmp_dir = TempDir::new().unwrap();
         let file_scan_tasks = setup(tmp_dir.path());
 
-        let loader = CachingDeleteFileLoader::new(FileIO::new_with_fs(), 10, Runtime::current());
-        let deleted = loader
+        let deleted = loader()
             .load_position_deletes(
                 file_scan_tasks[1].deletes(),
                 file_scan_tasks[0].data_file_path(),
@@ -1992,15 +1997,121 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_load_equality_deletes_reads_projected_columns() {
+    async fn test_load_position_deletes_reads_deletion_vector() {
+        let tmp_dir = TempDir::new().unwrap();
+        let table_location = tmp_dir.path().to_str().unwrap();
+        let blob = encode_dv_blob([0u64, 1, 5]);
+        let content_offset = 12u64;
+        let mut file_bytes = vec![0u8; content_offset as usize];
+        file_bytes.extend_from_slice(&blob);
+        let dv_path = format!("{table_location}/deletes.puffin");
+        std::fs::write(&dv_path, &file_bytes).unwrap();
+        let data_file_path = format!("{table_location}/data-1.parquet");
+        let dv = dv_task(
+            dv_path,
+            file_bytes.len() as u64,
+            data_file_path.clone(),
+            content_offset,
+            blob.len() as u64,
+            3,
+            None,
+        );
+
+        let deleted = loader()
+            .load_position_deletes(&[dv], &data_file_path)
+            .await
+            .unwrap();
+
+        assert_eq!(sorted_positions(&deleted), vec![0, 1, 5]);
+    }
+
+    #[tokio::test]
+    async fn test_load_position_deletes_reads_each_delete_file_once() {
+        let tmp_dir = TempDir::new().unwrap();
+        let file_scan_tasks = setup(tmp_dir.path());
+        let metrics = ScanMetrics::new();
+        let loader = loader().with_scan_metrics(metrics.clone());
+        let load = || {
+            loader.load_position_deletes(
+                file_scan_tasks[0].deletes(),
+                file_scan_tasks[0].data_file_path(),
+            )
+        };
+
+        let first = load().await.unwrap();
+        let bytes_read = metrics.bytes_read();
+        let second = load().await.unwrap();
+
+        assert_ne!(bytes_read, 0);
+        assert_eq!(
+            (sorted_positions(&second), metrics.bytes_read()),
+            (sorted_positions(&first), bytes_read)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_load_position_deletes_includes_rows_loaded_by_earlier_calls() {
+        let tmp_dir = TempDir::new().unwrap();
+        let file_scan_tasks = setup(tmp_dir.path());
+        let delete_files = file_scan_tasks[0].deletes();
+        let data_file_path = file_scan_tasks[0].data_file_path();
+        let loader = loader();
+
+        loader
+            .load_position_deletes(&delete_files[..1], data_file_path)
+            .await
+            .unwrap();
+        let deleted = loader
+            .load_position_deletes(&delete_files[1..], data_file_path)
+            .await
+            .unwrap();
+
+        assert_eq!(sorted_positions(&deleted), vec![
+            0, 1, 3, 5, 6, 8, 20, 21, 22, 23, 1022, 1023
+        ]);
+    }
+
+    #[tokio::test]
+    async fn test_load_position_deletes_of_no_files_is_empty() {
+        let deleted = loader()
+            .load_position_deletes(&[], "data-1.parquet")
+            .await
+            .unwrap();
+
+        assert!(deleted.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_load_position_deletes_rejects_missing_file() {
+        let tmp_dir = TempDir::new().unwrap();
+        let missing = FileScanTaskDeleteFile::builder()
+            .with_file_path(format!(
+                "{}/missing.parquet",
+                tmp_dir.path().to_str().unwrap()
+            ))
+            .with_file_size_in_bytes(100)
+            .with_file_type(DataContentType::PositionDeletes)
+            .with_file_format(DataFileFormat::Parquet)
+            .with_partition_spec_id(0)
+            .build()
+            .unwrap();
+
+        let result = loader()
+            .load_position_deletes(&[missing], "data-1.parquet")
+            .await;
+
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_load_equality_deletes_reads_projected_columns_by_field_id() {
         let tmp_dir = TempDir::new().unwrap();
         let eq_delete_path = setup_write_equality_delete_file_1(tmp_dir.path().to_str().unwrap());
 
-        let loader = CachingDeleteFileLoader::new(FileIO::new_with_fs(), 10, Runtime::current());
-        let batches = loader
+        let batches = loader()
             .load_equality_deletes(
                 &[equality_delete_file(&eq_delete_path, vec![2, 3])],
-                y_z_projection(),
+                y_z_projection("renamed_y"),
             )
             .await
             .unwrap();
@@ -2012,24 +2123,90 @@ mod tests {
         ]]);
     }
 
+    /// Both nested layouts: Java's, with `s.f` under `s`, and `EqualityDeleteWriter`'s, with
+    /// `s.f` as a top-level column.
+    #[tokio::test]
+    async fn test_load_equality_deletes_reads_nested_field_under_its_parent() {
+        let tmp_dir = TempDir::new().unwrap();
+        let schema = nested_eq_delete_table_schema();
+        let struct_layout = format!("{}/eq-delete.parquet", tmp_dir.path().to_str().unwrap());
+        write_struct_layout_eq_delete(&struct_layout, "f", "3", true, vec![7], None);
+        let rows = nested_rows_batch(&schema, &[(Some(1), Some((Some(7), 0)))]);
+        let writer_layout =
+            write_eq_delete_with_writer(&tmp_dir, schema.clone(), vec![3], rows).await;
+
+        for path in [struct_layout, writer_layout] {
+            let batches = loader()
+                .load_equality_deletes(&[equality_delete_file(&path, vec![3])], schema.clone())
+                .await
+                .unwrap();
+
+            let nested_f: Vec<ArrayRef> = batches
+                .iter()
+                .map(|b| Arc::clone(b.column(0).as_struct().column(0)))
+                .collect();
+            assert_eq!(nested_f, vec![
+                Arc::new(Int64Array::from(vec![7])) as ArrayRef
+            ]);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_load_equality_deletes_of_no_files_is_empty() {
+        let batches = loader()
+            .load_equality_deletes(&[], y_z_projection("y"))
+            .await
+            .unwrap();
+
+        assert!(batches.is_empty());
+    }
+
     #[tokio::test]
     async fn test_load_equality_deletes_rejects_files_of_other_equality_ids() {
         let tmp_dir = TempDir::new().unwrap();
-        let table_location = tmp_dir.path();
-        let file_scan_tasks = setup(table_location);
-        let eq_delete_path = setup_write_equality_delete_file_1(table_location.to_str().unwrap());
-        let loader = CachingDeleteFileLoader::new(FileIO::new_with_fs(), 10, Runtime::current());
+        let eq_delete_path = setup_write_equality_delete_file_1(tmp_dir.path().to_str().unwrap());
 
-        for delete_files in [
-            vec![equality_delete_file(&eq_delete_path, vec![2])],
-            file_scan_tasks[1].deletes().to_vec(),
-        ] {
-            let err = loader
-                .load_equality_deletes(&delete_files, y_z_projection())
-                .await
-                .unwrap_err();
-            assert_eq!(err.kind(), ErrorKind::DataInvalid);
-        }
+        let err = loader()
+            .load_equality_deletes(
+                &[
+                    equality_delete_file(&eq_delete_path, vec![2, 3]),
+                    equality_delete_file(&eq_delete_path, vec![2]),
+                ],
+                y_z_projection("y"),
+            )
+            .await
+            .unwrap_err();
+
+        assert_eq!(err.kind(), ErrorKind::DataInvalid);
+    }
+
+    #[tokio::test]
+    async fn test_load_equality_deletes_rejects_position_delete_files() {
+        let tmp_dir = TempDir::new().unwrap();
+        let file_scan_tasks = setup(tmp_dir.path());
+
+        let err = loader()
+            .load_equality_deletes(file_scan_tasks[0].deletes(), y_z_projection("y"))
+            .await
+            .unwrap_err();
+
+        assert_eq!(err.kind(), ErrorKind::DataInvalid);
+    }
+
+    #[tokio::test]
+    async fn test_load_equality_deletes_rejects_field_not_in_projection() {
+        let tmp_dir = TempDir::new().unwrap();
+        let eq_delete_path = setup_write_equality_delete_file_1(tmp_dir.path().to_str().unwrap());
+
+        let err = loader()
+            .load_equality_deletes(
+                &[equality_delete_file(&eq_delete_path, vec![4])],
+                y_z_projection("y"),
+            )
+            .await
+            .unwrap_err();
+
+        assert_eq!(err.kind(), ErrorKind::DataInvalid);
     }
 
     #[tokio::test]

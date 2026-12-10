@@ -48,24 +48,39 @@ pub trait DeleteFileLoader {
     ) -> Result<ArrowRecordBatchStream>;
 }
 
-/// Delete Loader
+/// Loads the deletes of a data file, for an engine that reads data files with its own reader.
+///
+/// A loader may cache what it loads for the scan it belongs to, so use one loader per scan.
 #[async_trait::async_trait]
 pub trait DeleteLoader: Send + Sync {
-    /// The rows deleted from `data_file_path` by the given position delete files and deletion vectors,
-    /// merged into one vector. Entries for other data files are ignored.
+    /// The rows deleted from `data_file_path` by the given position delete files and deletion
+    /// vectors, merged into one vector. Rows of other data files, and equality delete files in
+    /// `delete_files`, are ignored. A caching loader also includes the rows it loaded for
+    /// `data_file_path` in earlier calls.
     ///
     /// Java: `PositionDeleteIndex loadPositionDeletes(Iterable<DeleteFile>, CharSequence filePath)`
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a delete file cannot be read or is invalid, for example a deletion
+    /// vector whose cardinality differs from its record count, or a data file in `delete_files`.
     async fn load_position_deletes(
         &self,
         delete_files: &[FileScanTaskDeleteFile],
         data_file_path: &str,
-    ) -> Result<Arc<DeleteVector>>;
+    ) -> Result<DeleteVector>;
 
-    /// The deleted keys of the given equality delete files, read under `projection` (their equality
-    /// fields), with schema evolution applied. Callers group delete files by `equality_ids()`, as Java's
-    /// `DeleteFilter` does, and call this once per group.
+    /// The rows of the given equality delete files, read as `projection` pruned to their equality
+    /// fields: a nested field keeps its parent structs, and schema evolution is applied. The
+    /// files must share their equality field ids: group a data file's equality deletes by
+    /// `equality_ids()`, as Java's `DeleteFilter` does, and call this once per group.
     ///
     /// Java: `StructLikeSet loadEqualityDeletes(Iterable<DeleteFile>, Schema projection)`
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a file is not an equality delete file, the files' equality field ids
+    /// differ, an equality field is not in `projection`, or a file cannot be read.
     async fn load_equality_deletes(
         &self,
         delete_files: &[FileScanTaskDeleteFile],
