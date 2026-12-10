@@ -19,7 +19,7 @@
 
 use std::sync::Arc;
 
-use crate::arrow::ArrowReaderBuilder;
+use crate::arrow::{ArrowReaderBuilder, CachingDeleteFileLoader};
 use crate::encryption::EncryptionManager;
 use crate::encryption::kms::KeyManagementClient;
 use crate::error::invalid_data;
@@ -31,6 +31,7 @@ use crate::scan::TableScanBuilder;
 use crate::spec::{
     ManifestListReader, ManifestReader, SchemaRef, SnapshotRef, TableMetadata, TableMetadataRef,
 };
+use crate::util::available_parallelism;
 use crate::{Result, TableIdent};
 
 /// Builder to create table scan.
@@ -344,6 +345,15 @@ impl Table {
     /// Create a reader for the table.
     pub fn reader_builder(&self) -> ArrowReaderBuilder {
         ArrowReaderBuilder::new(self.file_io.clone(), self.runtime().clone())
+    }
+
+    /// Creates a loader for the table's delete files, with an empty cache. Use one per scan.
+    pub fn delete_loader(&self) -> CachingDeleteFileLoader {
+        CachingDeleteFileLoader::new(
+            self.file_io.clone(),
+            available_parallelism().get(),
+            self.runtime().clone(),
+        )
     }
 }
 
