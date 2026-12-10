@@ -663,7 +663,7 @@ impl FileScanTaskReader {
         }
 
         let position_deletes = position_deletes.await??;
-        if position_deletes.len() > 0 {
+        if !position_deletes.is_empty() {
             let delete_row_selection = ArrowReader::build_deletes_row_selection(
                 record_batch_stream_builder.metadata().row_groups(),
                 &selected_row_group_indices,
