@@ -33,7 +33,8 @@ use super::{
 use crate::arrow::build_partition_constant;
 use crate::arrow::int96::coerce_int96_timestamps;
 use crate::arrow::record_batch_transformer::{
-    BatchTransform, ColumnConstant, RecordBatchTransformer, RecordBatchTransformerBuilder,
+    BatchTransform, ColumnConstant, ColumnSource, RecordBatchTransformer,
+    RecordBatchTransformerBuilder,
 };
 use crate::error::{Result, invalid_data};
 use crate::metadata_columns::{
@@ -59,24 +60,99 @@ const PRUNABLE_METADATA_FIELDS: &[i32] = &[
     RESERVED_FIELD_ID_LAST_UPDATED_SEQUENCE_NUMBER,
 ];
 
-/// How each output column of a [`FileScanTask`] is read from its data file.
+/// How each output column of a [`FileScanTask`] is read from its Parquet data file.
+///
+/// The plan is computed from the file's schema, before any data is read. Read the
+/// columns of [`Self::read_schema`] from the file, then build each output column of
+/// [`Self::output_schema`] as its [`ColumnSource`] in [`Self::columns`] says: from a read
+/// column (by field id, name mapping or position, possibly promoted), a schema default, a
+/// per-file constant (identity partition values, `_file`, `_spec_id`, `_partition`), or a
+/// metadata column (`_pos`, `_row_id`, `_last_updated_sequence_number`).
+///
+/// This is what [`ArrowReader`] does for each file, without its Parquet reader.
 #[derive(Debug)]
-pub(crate) struct FileColumnPlan {
+pub struct FileColumnPlan {
     read_schema: ArrowSchemaRef,
     transform: BatchTransform,
     constants: HashMap<i32, ColumnConstant>,
 }
 
+impl FileScanTask {
+    /// Plans this task's output columns for a reader that reads its data file with its own
+    /// column selection, such as DataFusion's `ParquetSource`. `file_schema` is the data
+    /// file's Arrow schema as that reader reports it, before any field ids are assigned.
+    ///
+    /// The plan's [`read_schema`](FileColumnPlan::read_schema) is `file_schema` with field ids
+    /// resolved, followed by the [`RowNumber`] column when `_pos` or `_row_id` needs it, and
+    /// the indexes in its [`columns`](FileColumnPlan::columns) point into it. The reader reads
+    /// whichever of those columns the plan's sources use. The file's physical types are taken
+    /// as the reader reports them: the reader must read INT96 timestamps without overflow, for
+    /// example in the table's timestamp unit.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a projected column cannot be read from the file: for example a
+    /// required field is absent and has no `initial-default`, a stored type cannot be promoted
+    /// to the table's type, or a stored metadata column has no field id.
+    pub fn column_plan(&self, file_schema: &ArrowSchemaRef) -> Result<FileColumnPlan> {
+        FileColumnPlan::try_new(self, file_schema)
+    }
+}
+
 impl FileColumnPlan {
+    pub(crate) fn try_new(task: &FileScanTask, file_schema: &ArrowSchemaRef) -> Result<Self> {
+        let missing_field_ids = missing_field_ids(file_schema);
+        let use_position_fallback = missing_field_ids && task.name_mapping().is_none();
+        let resolved = assign_field_ids(file_schema, task, missing_field_ids)?
+            .unwrap_or_else(|| Arc::clone(file_schema));
+        let stored = stored_lineage(
+            task,
+            use_position_fallback,
+            |field_id| {
+                file_schema
+                    .fields()
+                    .iter()
+                    .position(|f| embedded_field_id(f) == Some(field_id))
+            },
+            &resolved,
+        );
+
+        let mut fields = resolved.fields().to_vec();
+        if needs_row_number(task) {
+            fields.push(row_number_field());
+        }
+        plan_read_schema(
+            transformer_builder(task, &stored)?,
+            Arc::new(ArrowSchema::new(fields)),
+        )
+    }
+
+    /// The columns to read from the data file, in the order the batches have them.
+    ///
+    /// Field ids are resolved as Java's `ReadConf` does: the file's own ids, or, when it
+    /// has none, ids from the table's name mapping (`ParquetSchemaUtil.applyNameMapping`)
+    /// or by position (`ParquetSchemaUtil.addFallbackIds` and `pruneColumnsFallback`). When
+    /// `_pos` or `_row_id` needs it, the last column is the [`RowNumber`] virtual column.
+    pub fn read_schema(&self) -> &ArrowSchemaRef {
+        &self.read_schema
+    }
+
     /// Where each column of [`Self::output_schema`] comes from, in order.
-    #[cfg(test)]
-    pub(crate) fn columns(&self) -> &[crate::arrow::record_batch_transformer::ColumnSource] {
+    pub fn columns(&self) -> &[ColumnSource] {
         self.transform.columns()
     }
 
+    /// The per-file constants, by field id, that [`ColumnSource::ConstantLookup`] and
+    /// [`ColumnSource::Coalesce`] refer to.
+    ///
+    /// Identity partition values are included as [`constants_map`](crate::arrow::constants_map) gives them, like
+    /// Java's `PartitionUtil.constantsMap`.
+    pub fn constants(&self) -> &HashMap<i32, ColumnConstant> {
+        &self.constants
+    }
+
     /// The schema of the output batches.
-    #[cfg(test)]
-    pub(crate) fn output_schema(&self) -> &ArrowSchemaRef {
+    pub fn output_schema(&self) -> &ArrowSchemaRef {
         self.transform.target_schema()
     }
 
@@ -274,6 +350,14 @@ fn missing_field_ids(file_schema: &ArrowSchema) -> bool {
         .iter()
         .next()
         .is_some_and(|f| f.metadata().get(PARQUET_FIELD_ID_META_KEY).is_none())
+}
+
+/// The field id in `field`'s metadata, ignoring a missing or unparsable one.
+fn embedded_field_id(field: &Field) -> Option<i32> {
+    field
+        .metadata()
+        .get(PARQUET_FIELD_ID_META_KEY)
+        .and_then(|id| id.parse().ok())
 }
 
 /// Whether `task`'s columns need the `RowNumber` virtual column.
@@ -598,10 +682,12 @@ mod tests {
     use parquet::arrow::{ArrowWriter, PARQUET_FIELD_ID_META_KEY};
     use tempfile::TempDir;
 
-    use super::{FileColumnPlan, FileReadSetup};
+    use super::{FileColumnPlan, FileReadSetup, needs_row_number};
     use crate::Runtime;
-    use crate::arrow::record_batch_transformer::{ColumnSource, PromotePlan};
-    use crate::arrow::{ArrowReaderBuilder, datum_to_arrow_type_with_ree};
+    use crate::arrow::record_batch_transformer::PromoteStep;
+    use crate::arrow::{
+        ArrowReaderBuilder, ColumnSource, PromotePlan, datum_to_arrow_type_with_ree,
+    };
     use crate::io::FileIO;
     use crate::metadata_columns::{
         RESERVED_COL_NAME_LAST_UPDATED_SEQUENCE_NUMBER, RESERVED_COL_NAME_ROW_ID,
@@ -754,6 +840,42 @@ mod tests {
             .unwrap()
     }
 
+    /// Asserts that the plan for a reader of the whole file has `expected` columns.
+    async fn assert_file_schema_plan(task: FileScanTask, expected: Vec<ColumnSource>) {
+        check_file_schema_plan(task, Some(expected)).await;
+    }
+
+    /// Asserts that the plan for a reader of the whole file has `expected` columns, when
+    /// given, and that applying it to every column of the file gives the batches
+    /// `ArrowReader` returns.
+    async fn check_file_schema_plan(task: FileScanTask, expected: Option<Vec<ColumnSource>>) {
+        let file = File::open(task.data_file_path()).unwrap();
+        let metadata = ArrowReaderMetadata::load(&file, ArrowReaderOptions::default()).unwrap();
+        let plan = task.column_plan(metadata.schema()).unwrap();
+        if let Some(expected) = expected {
+            assert_eq!(plan.columns(), expected.as_slice());
+        }
+
+        let mut file_fields = plan.read_schema().fields().to_vec();
+        let mut options = ArrowReaderOptions::new();
+        if needs_row_number(&task) {
+            let row_number = file_fields.pop().unwrap();
+            options = options.with_virtual_columns(vec![row_number]).unwrap();
+        }
+        let options = options.with_schema(Arc::new(ArrowSchema::new(file_fields)));
+        let metadata =
+            ArrowReaderMetadata::try_new(Arc::clone(metadata.metadata()), options).unwrap();
+        let mut transformer = plan.into_transformer();
+        let planned: Vec<RecordBatch> =
+            ParquetRecordBatchReaderBuilder::new_with_metadata(file, metadata)
+                .build()
+                .unwrap()
+                .map(|batch| transformer.process_record_batch(batch.unwrap()).unwrap())
+                .collect();
+
+        assert_eq!(planned, read_with_arrow_reader(task).await);
+    }
+
     #[tokio::test]
     async fn plan_fills_added_column_with_null() {
         let dir = TempDir::new().unwrap();
@@ -765,7 +887,15 @@ mod tests {
         )]);
 
         let task = task(&path, schema, vec![1, 3], None, NO_LINEAGE);
-        assert_plan(task, vec![
+        assert_plan(task.clone(), vec![
+            ColumnSource::PassThrough { source_index: 0 },
+            ColumnSource::Add {
+                target_type: DataType::Utf8,
+                value: None,
+            },
+        ])
+        .await;
+        assert_file_schema_plan(task, vec![
             ColumnSource::PassThrough { source_index: 0 },
             ColumnSource::Add {
                 target_type: DataType::Utf8,
@@ -785,7 +915,15 @@ mod tests {
         ]);
 
         let task = task(&path, schema, vec![1, 3], None, NO_LINEAGE);
-        assert_plan(task, vec![
+        assert_plan(task.clone(), vec![
+            ColumnSource::PassThrough { source_index: 0 },
+            ColumnSource::Add {
+                target_type: DataType::Int32,
+                value: Some(PrimitiveLiteral::Int(7)),
+            },
+        ])
+        .await;
+        assert_file_schema_plan(task, vec![
             ColumnSource::PassThrough { source_index: 0 },
             ColumnSource::Add {
                 target_type: DataType::Int32,
@@ -802,9 +940,17 @@ mod tests {
         let schema = table_schema(PrimitiveType::Long, vec![]);
 
         let task = task(&path, schema, vec![2, 1], None, NO_LINEAGE);
-        assert_plan(task, vec![
+        assert_plan(task.clone(), vec![
             ColumnSource::Promote {
-                plan: PromotePlan::Cast(DataType::Int64),
+                plan: PromotePlan(PromoteStep::Cast(DataType::Int64)),
+                source_index: 1,
+            },
+            ColumnSource::PassThrough { source_index: 0 },
+        ])
+        .await;
+        assert_file_schema_plan(task, vec![
+            ColumnSource::Promote {
+                plan: PromotePlan(PromoteStep::Cast(DataType::Int64)),
                 source_index: 1,
             },
             ColumnSource::PassThrough { source_index: 0 },
@@ -823,7 +969,12 @@ mod tests {
         let schema = table_schema(PrimitiveType::Int, vec![]);
 
         let task = task(&path, schema, vec![2, 1], Some(name_mapping), NO_LINEAGE);
-        assert_plan(task, vec![
+        assert_plan(task.clone(), vec![
+            ColumnSource::PassThrough { source_index: 1 },
+            ColumnSource::PassThrough { source_index: 0 },
+        ])
+        .await;
+        assert_file_schema_plan(task, vec![
             ColumnSource::PassThrough { source_index: 1 },
             ColumnSource::PassThrough { source_index: 0 },
         ])
@@ -837,7 +988,11 @@ mod tests {
         let schema = table_schema(PrimitiveType::Int, vec![]);
 
         let task = task(&path, schema, vec![2], None, NO_LINEAGE);
-        assert_plan(task, vec![ColumnSource::PassThrough { source_index: 0 }]).await;
+        assert_plan(task.clone(), vec![ColumnSource::PassThrough {
+            source_index: 0,
+        }])
+        .await;
+        assert_file_schema_plan(task, vec![ColumnSource::PassThrough { source_index: 1 }]).await;
     }
 
     #[tokio::test]
@@ -860,7 +1015,7 @@ mod tests {
         };
 
         let task = task(&path, schema, project, None, lineage);
-        assert_plan(task, vec![
+        assert_plan(task.clone(), vec![
             ColumnSource::PassThrough { source_index: 0 },
             ColumnSource::ConstantLookup {
                 field_id: RESERVED_FIELD_ID_FILE,
@@ -877,6 +1032,32 @@ mod tests {
             ColumnSource::PassThrough { source_index: 1 },
             ColumnSource::RowId {
                 row_number_index: Some(1),
+                stored_index: None,
+                first_row_id: Some(100),
+            },
+            ColumnSource::ConstantLookup {
+                field_id: RESERVED_FIELD_ID_LAST_UPDATED_SEQUENCE_NUMBER,
+                target_type: datum_to_arrow_type_with_ree(&Datum::long(5)),
+            },
+        ])
+        .await;
+        assert_file_schema_plan(task, vec![
+            ColumnSource::PassThrough { source_index: 0 },
+            ColumnSource::ConstantLookup {
+                field_id: RESERVED_FIELD_ID_FILE,
+                target_type: datum_to_arrow_type_with_ree(&Datum::string(&path)),
+            },
+            ColumnSource::ConstantLookup {
+                field_id: RESERVED_FIELD_ID_SPEC_ID,
+                target_type: datum_to_arrow_type_with_ree(&Datum::int(0)),
+            },
+            ColumnSource::ConstantLookup {
+                field_id: RESERVED_FIELD_ID_PARTITION,
+                target_type: DataType::Struct(Fields::empty()),
+            },
+            ColumnSource::PassThrough { source_index: 2 },
+            ColumnSource::RowId {
+                row_number_index: Some(2),
                 stored_index: None,
                 first_row_id: Some(100),
             },
@@ -916,7 +1097,7 @@ mod tests {
         };
 
         let task = task(&path, schema, project, None, lineage);
-        assert_plan(task, vec![
+        assert_plan(task.clone(), vec![
             ColumnSource::PassThrough { source_index: 0 },
             ColumnSource::RowId {
                 row_number_index: Some(3),
@@ -926,6 +1107,20 @@ mod tests {
             ColumnSource::Coalesce {
                 field_id: RESERVED_FIELD_ID_LAST_UPDATED_SEQUENCE_NUMBER,
                 source_index: 2,
+                target_type: datum_to_arrow_type_with_ree(&Datum::long(5)),
+            },
+        ])
+        .await;
+        assert_file_schema_plan(task, vec![
+            ColumnSource::PassThrough { source_index: 0 },
+            ColumnSource::RowId {
+                row_number_index: Some(4),
+                stored_index: Some(2),
+                first_row_id: Some(100),
+            },
+            ColumnSource::Coalesce {
+                field_id: RESERVED_FIELD_ID_LAST_UPDATED_SEQUENCE_NUMBER,
+                source_index: 3,
                 target_type: datum_to_arrow_type_with_ree(&Datum::long(5)),
             },
         ])
@@ -944,7 +1139,20 @@ mod tests {
         ];
 
         let task = task(&path, schema, project, None, NO_LINEAGE);
-        assert_plan(task, vec![
+        assert_plan(task.clone(), vec![
+            ColumnSource::PassThrough { source_index: 0 },
+            ColumnSource::RowId {
+                row_number_index: None,
+                stored_index: None,
+                first_row_id: None,
+            },
+            ColumnSource::ConstantLookup {
+                field_id: RESERVED_FIELD_ID_LAST_UPDATED_SEQUENCE_NUMBER,
+                target_type: datum_to_arrow_type_with_ree(&Datum::long(0)),
+            },
+        ])
+        .await;
+        assert_file_schema_plan(task, vec![
             ColumnSource::PassThrough { source_index: 0 },
             ColumnSource::RowId {
                 row_number_index: None,
@@ -1075,5 +1283,60 @@ mod tests {
             .unwrap();
 
         plan_checked_against_read(task(&path, schema, vec![1, 2], None, NO_LINEAGE)).await;
+    }
+
+    #[tokio::test]
+    async fn file_schema_plan_reads_fixed_size_list() {
+        use arrow_array::Array;
+        use arrow_array::builder::{FixedSizeListBuilder, Int32Builder};
+
+        use crate::spec::ListType;
+
+        let dir = TempDir::new().unwrap();
+        let mut list = FixedSizeListBuilder::new(Int32Builder::new(), 2).with_field(Arc::new(
+            file_field("element", DataType::Int32, true, Some(4)),
+        ));
+        for values in [[1, 2], [3, 4], [5, 6]] {
+            list.values().append_slice(&values);
+            list.append(true);
+        }
+        let list = list.finish();
+        let path = write_file(&dir, true, vec![(
+            file_field("v", list.data_type().clone(), true, Some(3)),
+            Arc::new(list),
+        )]);
+        let schema = table_schema(PrimitiveType::Int, vec![NestedField::optional(
+            3,
+            "v",
+            Type::List(ListType::new(
+                NestedField::list_element(4, Type::Primitive(PrimitiveType::Int), false).into(),
+            )),
+        )]);
+
+        check_file_schema_plan(task(&path, schema, vec![1, 3], None, NO_LINEAGE), None).await;
+    }
+
+    #[tokio::test]
+    async fn file_schema_plan_rejects_stored_row_id_without_field_id() {
+        let dir = TempDir::new().unwrap();
+        let path = write_file(&dir, true, vec![(
+            file_field(RESERVED_COL_NAME_ROW_ID, DataType::Int64, true, None),
+            Arc::new(Int64Array::from(vec![1, 2, 3])),
+        )]);
+        let task = task(
+            &path,
+            table_schema(PrimitiveType::Int, vec![]),
+            vec![1, RESERVED_FIELD_ID_ROW_ID],
+            None,
+            Lineage {
+                first_row_id: Some(0),
+                data_sequence_number: Some(1),
+            },
+        );
+        let file = File::open(&path).unwrap();
+        let metadata = ArrowReaderMetadata::load(&file, ArrowReaderOptions::default()).unwrap();
+
+        let err = task.column_plan(metadata.schema()).unwrap_err();
+        assert_eq!(err.kind(), crate::ErrorKind::FeatureUnsupported);
     }
 }

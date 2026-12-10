@@ -37,6 +37,9 @@ mod reader;
 pub mod record_batch_projector;
 pub(crate) mod record_batch_transformer;
 pub(crate) use record_batch_transformer::build_partition_constant;
+pub use record_batch_transformer::{
+    ColumnConstant, ColumnSource, PromotePlan, StructConstant, constants_map,
+};
 mod scan_metrics;
 mod value;
 
