@@ -30,7 +30,7 @@ use parquet::arrow::ParquetRecordBatchStreamBuilder;
 use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions};
 use parquet::encryption::decrypt::FileDecryptionProperties;
 
-use super::column_plan::FileReadSetup;
+use super::column_plan::{FileColumnPlan, FileReadSetup};
 use super::predicate_visitor::residual_for_missing_fields;
 use super::{ArrowFileReader, ArrowReader, ParquetReadOptions};
 use crate::arrow::caching_delete_file_loader::CachingDeleteFileLoader;
@@ -183,7 +183,9 @@ impl FileScanTaskReader {
             ParquetRecordBatchStreamBuilder::new_with_metadata(parquet_file_reader, arrow_metadata)
                 .with_projection(setup.projection_mask.clone());
 
-        let mut record_batch_transformer = setup.transformer_builder.build();
+        // An error planning the output columns is reported with the first batch, so a file
+        // that yields no batches reads as empty.
+        let mut record_batch_transformer = setup.into_plan().map(FileColumnPlan::into_transformer);
 
         if let Some(batch_size) = self.batch_size {
             record_batch_stream_builder = record_batch_stream_builder.with_batch_size(batch_size);
@@ -367,7 +369,13 @@ impl FileScanTaskReader {
         let record_batch_stream = record_batch_stream_builder.build()?.map(move |batch| {
             let batch = batch.map_err(|err| -> Error { err.into() })?;
             // Process the record batch (type promotion, column reordering, virtual fields, etc.)
-            record_batch_transformer.process_record_batch(batch)
+            match &mut record_batch_transformer {
+                Ok(transformer) => transformer.process_record_batch(batch),
+                Err(err) => Err(std::mem::replace(
+                    err,
+                    Error::new(ErrorKind::Unexpected, "failed to plan the output columns"),
+                )),
+            }
         });
 
         Ok(Box::pin(record_batch_stream) as ArrowRecordBatchStream)
@@ -524,7 +532,7 @@ impl ArrowReader {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::HashMap;
     use std::fs::File;
     use std::sync::Arc;
@@ -726,7 +734,7 @@ mod tests {
     }
 
     // ArrowWriter cannot write INT96, so we use SerializedFileWriter directly.
-    fn write_int96_parquet_file(
+    pub(crate) fn write_int96_parquet_file(
         table_location: &str,
         filename: &str,
         with_field_ids: bool,
