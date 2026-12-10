@@ -150,6 +150,7 @@ impl DeleteFilter {
     }
 
     /// Retrieve a delete vector for the data file associated with a given file scan task
+    #[cfg(test)]
     pub(crate) fn get_delete_vector(
         &self,
         file_scan_task: &FileScanTask,
