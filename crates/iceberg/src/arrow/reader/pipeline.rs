@@ -37,6 +37,7 @@ use crate::arrow::caching_delete_file_loader::CachingDeleteFileLoader;
 use crate::arrow::delete_file_loader::DeleteLoader;
 use crate::arrow::delete_filter::is_equality_delete;
 use crate::arrow::scan_metrics::{CountingFileRead, ScanMetrics, ScanResult};
+use crate::delete_vector::DeleteVector;
 use crate::encryption::StandardKeyMetadata;
 use crate::error::Result;
 use crate::expr::BoundPredicate;
@@ -137,25 +138,20 @@ impl FileScanTaskReader {
         let should_load_page_index = (self.row_selection_enabled && task.predicate().is_some())
             || !task.deletes().is_empty();
 
-        let eq_deletes: Vec<_> = task
-            .deletes()
-            .iter()
-            .filter(|f| is_equality_delete(f))
-            .cloned()
-            .collect();
+        let (eq_deletes, position_deletes): (Vec<_>, Vec<_>) =
+            task.deletes().iter().cloned().partition(is_equality_delete);
         let delete_filter_rx = self
             .delete_file_loader
             .load_deletes(&eq_deletes, task.schema_ref());
 
-        let position_deletes = {
+        let position_deletes = (!position_deletes.is_empty()).then(|| {
             let loader = self.delete_file_loader.clone();
-            let deletes = task.deletes().to_vec();
             let path = task.data_file_path().to_string();
             self.runtime
                 .io()
-                .spawn(async move { loader.load_position_deletes(&deletes, &path).await })
+                .spawn(async move { loader.load_position_deletes(&position_deletes, &path).await })
                 .abort_on_drop()
-        };
+        });
 
         // `try_flatten_unordered` stops polling the buffered opens once it holds
         // `concurrency_limit_data_files` streams, so spawn the open (#3276).
@@ -349,7 +345,10 @@ impl FileScanTaskReader {
             }
         }
 
-        let position_deletes = position_deletes.await??;
+        let position_deletes = match position_deletes {
+            Some(position_deletes) => position_deletes.await??,
+            None => DeleteVector::default(),
+        };
         if !position_deletes.is_empty() {
             let delete_row_selection = ArrowReader::build_deletes_row_selection(
                 record_batch_stream_builder.metadata().row_groups(),
