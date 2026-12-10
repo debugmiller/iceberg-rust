@@ -1930,6 +1930,108 @@ mod tests {
         );
     }
 
+    fn equality_delete_file(path: &str, equality_ids: Vec<i32>) -> FileScanTaskDeleteFile {
+        FileScanTaskDeleteFile::builder()
+            .with_file_path(path.to_string())
+            .with_file_size_in_bytes(std::fs::metadata(path).unwrap().len())
+            .with_file_type(DataContentType::EqualityDeletes)
+            .with_file_format(DataFileFormat::Parquet)
+            .with_partition_spec_id(0)
+            .with_equality_ids(Some(equality_ids))
+            .build()
+            .unwrap()
+    }
+
+    fn y_z_projection() -> SchemaRef {
+        Arc::new(
+            Schema::builder()
+                .with_fields(vec![
+                    NestedField::optional(2, "y", Type::Primitive(PrimitiveType::Long)).into(),
+                    NestedField::optional(3, "z", Type::Primitive(PrimitiveType::Long)).into(),
+                ])
+                .build()
+                .unwrap(),
+        )
+    }
+
+    #[tokio::test]
+    async fn test_load_position_deletes_merges_files_and_skips_equality_deletes() {
+        let tmp_dir = TempDir::new().unwrap();
+        let table_location = tmp_dir.path();
+        let file_scan_tasks = setup(table_location);
+        let eq_delete_path = setup_write_equality_delete_file_1(table_location.to_str().unwrap());
+        let mut delete_files = file_scan_tasks[0].deletes().to_vec();
+        delete_files.push(equality_delete_file(&eq_delete_path, vec![2, 3]));
+
+        let loader = CachingDeleteFileLoader::new(FileIO::new_with_fs(), 10, Runtime::current());
+        let deleted = loader
+            .load_position_deletes(&delete_files, file_scan_tasks[0].data_file_path())
+            .await
+            .unwrap();
+
+        assert_eq!(sorted_positions(&deleted), vec![
+            0, 1, 3, 5, 6, 8, 20, 21, 22, 23, 1022, 1023
+        ]);
+    }
+
+    #[tokio::test]
+    async fn test_load_position_deletes_ignores_rows_of_other_data_files() {
+        let tmp_dir = TempDir::new().unwrap();
+        let file_scan_tasks = setup(tmp_dir.path());
+
+        let loader = CachingDeleteFileLoader::new(FileIO::new_with_fs(), 10, Runtime::current());
+        let deleted = loader
+            .load_position_deletes(
+                file_scan_tasks[1].deletes(),
+                file_scan_tasks[0].data_file_path(),
+            )
+            .await
+            .unwrap();
+
+        assert!(deleted.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_load_equality_deletes_reads_projected_columns() {
+        let tmp_dir = TempDir::new().unwrap();
+        let eq_delete_path = setup_write_equality_delete_file_1(tmp_dir.path().to_str().unwrap());
+
+        let loader = CachingDeleteFileLoader::new(FileIO::new_with_fs(), 10, Runtime::current());
+        let batches = loader
+            .load_equality_deletes(
+                &[equality_delete_file(&eq_delete_path, vec![2, 3])],
+                y_z_projection(),
+            )
+            .await
+            .unwrap();
+
+        let columns: Vec<Vec<ArrayRef>> = batches.iter().map(|b| b.columns().to_vec()).collect();
+        assert_eq!(columns, vec![vec![
+            Arc::new(Int64Array::from(vec![1, 2])) as ArrayRef,
+            Arc::new(Int64Array::from(vec![Some(100), None])) as ArrayRef,
+        ]]);
+    }
+
+    #[tokio::test]
+    async fn test_load_equality_deletes_rejects_files_of_other_equality_ids() {
+        let tmp_dir = TempDir::new().unwrap();
+        let table_location = tmp_dir.path();
+        let file_scan_tasks = setup(table_location);
+        let eq_delete_path = setup_write_equality_delete_file_1(table_location.to_str().unwrap());
+        let loader = CachingDeleteFileLoader::new(FileIO::new_with_fs(), 10, Runtime::current());
+
+        for delete_files in [
+            vec![equality_delete_file(&eq_delete_path, vec![2])],
+            file_scan_tasks[1].deletes().to_vec(),
+        ] {
+            let err = loader
+                .load_equality_deletes(&delete_files, y_z_projection())
+                .await
+                .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::DataInvalid);
+        }
+    }
+
     #[tokio::test]
     async fn test_large_equality_delete_batch_stack_overflow() {
         let tmp_dir = TempDir::new().unwrap();
