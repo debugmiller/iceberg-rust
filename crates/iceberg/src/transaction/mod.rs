@@ -56,6 +56,7 @@ pub use action::*;
 mod append;
 mod expire_snapshots;
 mod manage_snapshots;
+mod remove_schemas;
 mod rewrite_files;
 pub(crate) mod snapshot;
 mod sort_order;
@@ -77,6 +78,7 @@ use crate::transaction::action::TransactionActionEntry;
 pub use crate::transaction::append::FastAppendAction;
 pub use crate::transaction::expire_snapshots::ExpireSnapshotsAction;
 pub use crate::transaction::manage_snapshots::ManageSnapshotsAction;
+pub use crate::transaction::remove_schemas::RemoveSchemasAction;
 pub use crate::transaction::rewrite_files::RewriteFilesAction;
 pub use crate::transaction::sort_order::ReplaceSortOrderAction;
 pub use crate::transaction::update_location::UpdateLocationAction;
@@ -179,6 +181,12 @@ impl Transaction {
     /// Creates a fast append action.
     pub fn fast_append(&self) -> FastAppendAction {
         FastAppendAction::new()
+    }
+
+    /// Removes the schemas of the table that nothing refers to: every one but the current schema
+    /// and those its snapshots name.
+    pub fn remove_schemas(&self) -> RemoveSchemasAction {
+        RemoveSchemasAction::new()
     }
 
     /// Creates a rewrite files action, which replaces data files with others in one snapshot.
