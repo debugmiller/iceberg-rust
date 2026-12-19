@@ -21,6 +21,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use uuid::Uuid;
 
+use super::merge_manifests::{MANIFEST_MERGE_TARGET_SIZE_BYTES, merge_small_manifests};
 use super::{
     AddedManifests, AttemptContext, SnapshotCommitInput, current_manifests, generate_snapshot_id,
     manifest_list_path, validate_partition_value, write_added_manifest, write_snapshot_commit,
@@ -40,11 +41,14 @@ pub(crate) struct AppendIntent {
     pub snapshot_properties: HashMap<String, String>,
     /// Data files to add. The action validates them before each attempt.
     pub data_files: Vec<DataFile>,
+    /// Merge the small data manifests carried forward once this many have built up
+    /// (see [`merge_small_manifests`]).
+    pub manifest_merge_min_count: Option<usize>,
 }
 
 /// Retry-persistent state for an append-shaped action: added data files go
 /// into new manifests, and the current snapshot's manifests are carried
-/// forward untouched (no filtering, no merging).
+/// forward untouched (no filtering), merged only when the intent asks for it.
 ///
 /// One producer lives for one logical execution of an action. It is driven
 /// once per attempt via [`SimpleSnapshotProducer::apply`]: logical identity
@@ -97,14 +101,23 @@ impl SimpleSnapshotProducer {
         let snapshot_id = self.snapshot_id(table);
 
         let mut manifests = current_manifests(table).await?;
+        let mut ctx = AttemptContext {
+            table,
+            snapshot_id,
+            commit_uuid: self.commit_uuid,
+            manifest_counter: &mut self.manifest_counter,
+            owned_artifacts: &mut self.owned_artifacts,
+        };
+        if let Some(min_count) = self.intent.manifest_merge_min_count {
+            manifests = merge_small_manifests(
+                &mut ctx,
+                manifests,
+                min_count,
+                MANIFEST_MERGE_TARGET_SIZE_BYTES,
+            )
+            .await?;
+        }
         if !self.intent.data_files.is_empty() {
-            let mut ctx = AttemptContext {
-                table,
-                snapshot_id,
-                commit_uuid: self.commit_uuid,
-                manifest_counter: &mut self.manifest_counter,
-                owned_artifacts: &mut self.owned_artifacts,
-            };
             manifests.extend(
                 Self::added_manifests(&self.intent.data_files, &mut self.added_manifests, &mut ctx)
                     .await?,
@@ -269,6 +282,7 @@ mod tests {
             commit_uuid,
             snapshot_properties: HashMap::new(),
             data_files,
+            manifest_merge_min_count: None,
         })
     }
 

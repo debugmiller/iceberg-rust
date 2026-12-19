@@ -38,6 +38,7 @@ type Precondition = Arc<dyn Fn(&Table) -> Result<()> + Send + Sync>;
 pub struct FastAppendAction {
     check_duplicate: bool,
     precondition: Option<Precondition>,
+    merge_manifests_from: Option<usize>,
     /// Overrides the commit UUID of the producer created in `new_state`.
     commit_uuid: Option<Uuid>,
     snapshot_properties: HashMap<String, String>,
@@ -52,11 +53,20 @@ impl FastAppendAction {
         Self {
             check_duplicate: true,
             precondition: None,
+            merge_manifests_from: None,
             commit_uuid: None,
             snapshot_properties: HashMap::default(),
             added_data_files: vec![],
             added_paths: HashSet::new(),
         }
+    }
+
+    /// Rewrite the small data manifests the snapshot carries forward as fewer, larger ones once
+    /// `min_count` of them have built up (see `merge_small_manifests`), instead of leaving one manifest
+    /// per commit. The manifest this commit adds is not merged until a later commit.
+    pub fn with_manifest_merge(mut self, min_count: usize) -> Self {
+        self.merge_manifests_from = Some(min_count);
+        self
     }
 
     /// Set whether to check duplicate files
@@ -141,6 +151,7 @@ impl TransactionAction for FastAppendAction {
             commit_uuid: self.commit_uuid,
             snapshot_properties: self.snapshot_properties.clone(),
             data_files: self.added_data_files.clone(),
+            manifest_merge_min_count: self.merge_manifests_from,
         })
     }
 
@@ -1379,5 +1390,370 @@ mod tests {
         assert_eq!(summary.get("total-records").unwrap(), "2");
 
         (s1_snapshot, s2_snapshot)
+    }
+}
+
+#[cfg(test)]
+mod merge_tests {
+    use std::collections::{BTreeMap, HashMap};
+    use std::sync::Arc;
+
+    use tempfile::TempDir;
+
+    use crate::io::LocalFsStorageFactory;
+    use crate::memory::{MEMORY_CATALOG_WAREHOUSE, MemoryCatalogBuilder};
+    use crate::spec::{
+        DataContentType, DataFileBuilder, DataFileFormat, FormatVersion, ManifestStatus,
+        NestedField, PrimitiveType, Schema, Struct, Type,
+    };
+    use crate::table::Table;
+    use crate::transaction::{ApplyTransactionAction, Transaction};
+    use crate::{Catalog, CatalogBuilder, NamespaceIdent, TableCreation};
+
+    async fn new_table(format: FormatVersion, dir: &TempDir) -> (impl Catalog, Table) {
+        let warehouse = format!("file://{}", dir.path().join("warehouse").display());
+        let catalog = MemoryCatalogBuilder::default()
+            .with_storage_factory(Arc::new(LocalFsStorageFactory))
+            .load(
+                "memory",
+                HashMap::from([(MEMORY_CATALOG_WAREHOUSE.to_string(), warehouse)]),
+            )
+            .await
+            .unwrap();
+        let namespace = NamespaceIdent::new("ns".to_string());
+        catalog
+            .create_namespace(&namespace, HashMap::new())
+            .await
+            .unwrap();
+        let schema = Schema::builder()
+            .with_fields(vec![
+                NestedField::required(1, "id", Type::Primitive(PrimitiveType::Int)).into(),
+            ])
+            .build()
+            .unwrap();
+        let table = catalog
+            .create_table(
+                &namespace,
+                TableCreation::builder()
+                    .name("merge".to_string())
+                    .schema(schema)
+                    .format_version(format)
+                    .build(),
+            )
+            .await
+            .unwrap();
+        (catalog, table)
+    }
+
+    /// Appends one file of `n + 1` rows, merging manifests from `merge` if given.
+    async fn append(
+        catalog: &impl Catalog,
+        table: &Table,
+        n: usize,
+        merge: Option<usize>,
+    ) -> Table {
+        let file = DataFileBuilder::default()
+            .partition_spec_id(0)
+            .content(DataContentType::Data)
+            .file_path(format!("{}/data/f{n}.parquet", table.metadata().location()))
+            .file_format(DataFileFormat::Parquet)
+            .file_size_in_bytes(100)
+            .record_count(n as u64 + 1)
+            .partition(Struct::empty())
+            .build()
+            .unwrap();
+        let tx = Transaction::new(table);
+        let mut action = tx.fast_append().add_data_files([file]);
+        if let Some(min) = merge {
+            action = action.with_manifest_merge(min);
+        }
+        action.apply(tx).unwrap().commit(catalog).await.unwrap()
+    }
+
+    /// Merges `manifests` as an append to `table` would, once `min_count` are candidates.
+    async fn merge(
+        table: &Table,
+        manifests: Vec<crate::spec::ManifestFile>,
+        min_count: usize,
+    ) -> Vec<crate::spec::ManifestFile> {
+        use std::collections::HashSet;
+
+        use uuid::Uuid;
+
+        use crate::transaction::snapshot::merge_manifests::merge_small_manifests;
+        use crate::transaction::snapshot::{AttemptContext, generate_snapshot_id};
+
+        let mut manifest_counter = 0;
+        let mut owned_artifacts = HashSet::new();
+        let mut ctx = AttemptContext {
+            table,
+            snapshot_id: generate_snapshot_id(table),
+            commit_uuid: Uuid::new_v4(),
+            manifest_counter: &mut manifest_counter,
+            owned_artifacts: &mut owned_artifacts,
+        };
+        merge_small_manifests(&mut ctx, manifests, min_count, 8 * 1024 * 1024)
+            .await
+            .unwrap()
+    }
+
+    /// Every live file of the table's current snapshot: path to (rows, first row id, snapshot id, sequence number).
+    async fn live_files(
+        table: &Table,
+    ) -> (
+        BTreeMap<String, (u64, Option<i64>, Option<i64>, Option<i64>)>,
+        usize,
+    ) {
+        let snapshot = table.metadata().current_snapshot().unwrap();
+        let list = table.manifest_list_reader(snapshot).load().await.unwrap();
+        let mut files = BTreeMap::new();
+        for manifest_file in list.entries() {
+            let manifest = table.manifest_reader().read(manifest_file).await.unwrap();
+            for entry in manifest.entries() {
+                if entry.status() == ManifestStatus::Deleted {
+                    continue;
+                }
+                let file = entry.data_file();
+                let seen = files.insert(
+                    file.file_path().to_string(),
+                    (
+                        file.record_count(),
+                        file.first_row_id(),
+                        entry.snapshot_id(),
+                        entry.sequence_number(),
+                    ),
+                );
+                assert!(seen.is_none(), "{} is in two manifests", file.file_path());
+            }
+        }
+        (files, list.entries().len())
+    }
+
+    async fn merges_without_changing_the_files(format: FormatVersion) {
+        let dir = TempDir::new().unwrap();
+        let (catalog, mut table) = new_table(format, &dir).await;
+        // What each file had when its own commit made it: rows, first row id, snapshot, sequence number.
+        let mut at_commit = BTreeMap::new();
+        let mut most_manifests = 0;
+        for n in 0..23 {
+            table = append(&catalog, &table, n, Some(5)).await;
+            let (files, manifests) = live_files(&table).await;
+            most_manifests = most_manifests.max(manifests);
+            let name = format!("f{n}.parquet");
+            let (path, v) = files
+                .iter()
+                .find(|(path, _)| path.ends_with(&name))
+                .unwrap_or_else(|| panic!("{name} is not in the table after its commit"));
+            at_commit.insert(path.clone(), *v);
+        }
+        let (files, manifests) = live_files(&table).await;
+        // Without merging there would be 23; with 5 to merge there are never many more than that.
+        assert!(manifests < 12, "{manifests} manifests after 23 commits");
+        assert!(most_manifests < 12, "{most_manifests} manifests at most");
+        assert_eq!(files.len(), 23);
+        for (path, now) in &files {
+            let then = at_commit[path];
+            assert_eq!(then.0, now.0, "{path}: rows");
+            assert_eq!(then.1, now.1, "{path}: first row id");
+            assert_eq!(then.3, now.3, "{path}: sequence number");
+            // The snapshot that added a file stays the one that did, though its manifest was rewritten.
+            assert_eq!(then.2, now.2, "{path}: snapshot id");
+        }
+        // No row id is given twice.
+        let mut ranges: Vec<(i64, i64)> = files
+            .values()
+            .filter_map(|(rows, first, ..)| first.map(|f| (f, f + *rows as i64)))
+            .collect();
+        ranges.sort();
+        for pair in ranges.windows(2) {
+            assert!(pair[0].1 <= pair[1].0, "row ids overlap: {pair:?}");
+        }
+        if format == FormatVersion::V3 {
+            assert_eq!(ranges.len(), 23);
+        }
+    }
+
+    #[tokio::test]
+    async fn manifest_merge_keeps_every_file_v2() {
+        merges_without_changing_the_files(FormatVersion::V2).await;
+    }
+
+    #[tokio::test]
+    async fn manifest_merge_keeps_every_file_v3() {
+        merges_without_changing_the_files(FormatVersion::V3).await;
+    }
+
+    #[tokio::test]
+    async fn the_next_table_version_takes_the_parsed_manifests() {
+        let dir = TempDir::new().unwrap();
+        let (catalog, mut table) = new_table(FormatVersion::V2, &dir).await;
+        for n in 0..6 {
+            table = append(&catalog, &table, n, None).await;
+        }
+        // Parse everything into this version's cache.
+        let (_, manifests) = live_files(&table).await;
+        assert_eq!(manifests, 6);
+
+        let next = append(&catalog, &table, 6, None).await;
+        let ident = table.identifier().clone();
+        let reloaded = catalog.load_table(&ident).await.unwrap();
+        assert_eq!(reloaded.metadata_location(), next.metadata_location());
+        let (reloaded, carried) = reloaded.with_manifests_of(&table).await.unwrap();
+        // The six manifests the version before had; the seventh is new.
+        assert_eq!(carried, 6);
+        let (files, manifests) = live_files(&reloaded).await;
+        assert_eq!((files.len(), manifests), (7, 7));
+    }
+
+    /// What S3 Tables' compaction leaves: for each file it rewrites, one manifest adding the new file and one that
+    /// only records the old file as deleted. They merge too, and as in Java the deletions of earlier snapshots are left out.
+    #[tokio::test]
+    async fn manifest_merge_consolidates_delete_only_manifests_and_drops_old_deletions() {
+        use crate::spec::{ManifestWriterBuilder, Struct};
+
+        let dir = TempDir::new().unwrap();
+        let (_catalog, table) = new_table(FormatVersion::V2, &dir).await;
+        let schema = table.metadata().current_schema().clone();
+        let spec = table.metadata().default_partition_spec().as_ref().clone();
+        let file = |name: String, rows: u64| {
+            DataFileBuilder::default()
+                .partition_spec_id(0)
+                .content(DataContentType::Data)
+                .file_path(format!(
+                    "{}/data/{name}.parquet",
+                    table.metadata().location()
+                ))
+                .file_format(DataFileFormat::Parquet)
+                .file_size_in_bytes(100)
+                .record_count(rows)
+                .partition(Struct::empty())
+                .build()
+                .unwrap()
+        };
+        let output = |tag: String| {
+            table
+                .file_io()
+                .new_output(format!(
+                    "{}/metadata/merge-test-{tag}.avro",
+                    table.metadata().location()
+                ))
+                .unwrap()
+        };
+        let compaction_snapshot = 99;
+        let mut manifests = Vec::new();
+        for i in 0..4i64 {
+            let mut writer = ManifestWriterBuilder::new(
+                output(format!("add{i}")),
+                Some(compaction_snapshot),
+                schema.clone(),
+                spec.clone(),
+            )
+            .build_v2_data();
+            writer
+                .add_file(file(format!("new{i}"), 100), 50 + i)
+                .unwrap();
+            let mut added = writer.write_manifest_file().await.unwrap();
+            added.sequence_number = 60;
+            added.min_sequence_number = 50;
+            manifests.push(added);
+
+            let mut writer = ManifestWriterBuilder::new(
+                output(format!("del{i}")),
+                Some(compaction_snapshot),
+                schema.clone(),
+                spec.clone(),
+            )
+            .build_v2_data();
+            writer
+                .add_delete_file(file(format!("old{i}"), 10), 3 + i, Some(3 + i))
+                .unwrap();
+            let mut deleted = writer.write_manifest_file().await.unwrap();
+            deleted.sequence_number = 60;
+            deleted.min_sequence_number = 3;
+            assert!(deleted.has_deleted_files() && !deleted.has_added_files());
+            manifests.push(deleted);
+        }
+
+        let merged = merge(&table, manifests, 5).await;
+        assert_eq!(merged.len(), 1, "eight manifests became one");
+        assert_eq!(merged[0].existing_files_count, Some(4));
+        assert_eq!(merged[0].deleted_files_count, Some(0));
+
+        let manifest = table.manifest_reader().read(&merged[0]).await.unwrap();
+        let mut seen = BTreeMap::new();
+        for entry in manifest.entries() {
+            let name = entry
+                .data_file()
+                .file_path()
+                .rsplit('/')
+                .next()
+                .unwrap()
+                .to_string();
+            seen.insert(
+                name,
+                (entry.status(), entry.snapshot_id(), entry.sequence_number()),
+            );
+        }
+        assert_eq!(
+            seen.len(),
+            4,
+            "the four deletions of the earlier snapshot are gone"
+        );
+        for i in 0..4i64 {
+            assert_eq!(
+                seen[&format!("new{i}.parquet")],
+                (
+                    ManifestStatus::Existing,
+                    Some(compaction_snapshot),
+                    Some(50 + i)
+                ),
+                "a live file keeps the snapshot and sequence number it had"
+            );
+            assert!(!seen.contains_key(&format!("old{i}.parquet")));
+        }
+    }
+
+    /// A pack of manifests that only record deletions of earlier snapshots leaves nothing to write.
+    #[tokio::test]
+    async fn manifest_merge_of_only_old_deletions_leaves_no_manifest() {
+        use crate::spec::{ManifestWriterBuilder, Struct};
+
+        let dir = TempDir::new().unwrap();
+        let (_catalog, table) = new_table(FormatVersion::V2, &dir).await;
+        let schema = table.metadata().current_schema().clone();
+        let spec = table.metadata().default_partition_spec().as_ref().clone();
+        let mut manifests = Vec::new();
+        for i in 0..6i64 {
+            let file = DataFileBuilder::default()
+                .partition_spec_id(0)
+                .content(DataContentType::Data)
+                .file_path(format!(
+                    "{}/data/old{i}.parquet",
+                    table.metadata().location()
+                ))
+                .file_format(DataFileFormat::Parquet)
+                .file_size_in_bytes(100)
+                .record_count(10)
+                .partition(Struct::empty())
+                .build()
+                .unwrap();
+            let output = table
+                .file_io()
+                .new_output(format!(
+                    "{}/metadata/only-del-{i}.avro",
+                    table.metadata().location()
+                ))
+                .unwrap();
+            let mut writer =
+                ManifestWriterBuilder::new(output, Some(99), schema.clone(), spec.clone())
+                    .build_v2_data();
+            writer.add_delete_file(file, 3 + i, Some(3 + i)).unwrap();
+            let mut manifest = writer.write_manifest_file().await.unwrap();
+            manifest.sequence_number = 60;
+            manifest.min_sequence_number = 3;
+            manifests.push(manifest);
+        }
+        let merged = merge(&table, manifests, 5).await;
+        assert!(merged.is_empty(), "{} manifests left", merged.len());
     }
 }

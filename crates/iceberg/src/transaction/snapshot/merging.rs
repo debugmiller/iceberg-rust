@@ -684,6 +684,7 @@ mod tests {
                 data_file(&s0, "test/x.parquet", 1),
                 data_file(&s0, "test/y.parquet", 1),
             ],
+            manifest_merge_min_count: None,
         });
         let mut b_intent = intent(Operation::Delete);
         b_intent.removed_data_files = vec![data_file(&s0, "test/x.parquet", 1)];

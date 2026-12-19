@@ -27,6 +27,7 @@
 // producer.
 #[allow(dead_code)]
 pub(crate) mod manifest_filter;
+pub(crate) mod merge_manifests;
 #[allow(dead_code)]
 pub(crate) mod merging;
 pub(crate) mod simple;

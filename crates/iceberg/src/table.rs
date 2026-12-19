@@ -292,6 +292,26 @@ impl Table {
         &self.file_io
     }
 
+    /// Returns this table with the parsed manifests of `previous`'s cache that its current snapshot
+    /// lists, and how many that was.
+    ///
+    /// A table loaded after a commit starts with an empty cache, so a reader of a table that is committed
+    /// to often parses every manifest again for each version, though manifests never change. Call this
+    /// on the new version with the one read before it. It reads the snapshot's manifest list (which a
+    /// scan reads next, from the cache), and copies only the manifests that list names, so the cache
+    /// does not grow with the manifests of snapshots that are gone.
+    pub async fn with_manifests_of(self, previous: &Table) -> Result<(Self, usize)> {
+        let Some(snapshot) = self.metadata.current_snapshot() else {
+            return Ok((self, 0));
+        };
+        let list = self.manifest_list_reader(snapshot).load().await?;
+        let carried = self
+            .object_cache
+            .carry_over_manifests(&previous.object_cache, list.entries())
+            .await;
+        Ok((self, carried))
+    }
+
     /// Drops every manifest and manifest list cached for this table and its clones.
     pub(crate) fn invalidate_object_cache(&self) {
         self.object_cache.invalidate_all();

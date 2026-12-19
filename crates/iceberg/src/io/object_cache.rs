@@ -141,6 +141,32 @@ impl ObjectCache {
         }))
     }
 
+    /// Copies from `previous` the parsed manifests among `manifest_files`, so a table loaded again after a
+    /// commit does not read and parse the manifests it shares with the one before. Manifests are immutable,
+    /// and an entry's key carries every value its parse inherits from the manifest list, so an entry is the
+    /// same whichever table version it was parsed for. Returns how many were copied.
+    pub(crate) async fn carry_over_manifests(
+        &self,
+        previous: &ObjectCache,
+        manifest_files: &[ManifestFile],
+    ) -> usize {
+        if previous.cache_size_bytes == 0 {
+            return 0;
+        }
+        let (Some(cache), Some(previous)) = (self.cache(), previous.cache.get()) else {
+            return 0;
+        };
+        let mut carried = 0;
+        for manifest_file in manifest_files {
+            let key = CachedObjectKey::Manifest(ManifestKey::new(manifest_file));
+            if let Some(item) = previous.get(&key).await {
+                cache.insert(key, item).await;
+                carried += 1;
+            }
+        }
+        carried
+    }
+
     /// Returns the cached [`Manifest`] for `manifest_file`, or awaits `load`
     /// and caches its result if not present
     pub(crate) async fn get_or_load_manifest(

@@ -55,6 +55,7 @@ pub(crate) async fn append_to(table: &Table, data_files: Vec<DataFile>) -> Table
         commit_uuid: None,
         snapshot_properties: HashMap::new(),
         data_files,
+        manifest_merge_min_count: None,
     });
     let updates = producer.apply(table).await.unwrap().take_updates();
     Transaction::update_table_metadata(table.clone(), &updates).unwrap()
